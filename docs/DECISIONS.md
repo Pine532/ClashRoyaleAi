@@ -8786,3 +8786,42 @@ Plan: `docs/design/plans/2026-12-06-aws-spot-training.md`. Scripts: `tools/cloud
   - In the container (18 cores) the default ran at 42 updates/h, against 154 at `OMP_NUM_THREADS=4` and 108 at 8.
   - The benchmark sweeps 2, 4 and 8 first, then runs the other setups at the best count.
   - The thread count changes how the work is split, not what is computed.
+
+## 2026-12-07: the cloud plan moves to a GPU instance (the user)
+
+- *The change:* one g6.8xlarge on spot (1 NVIDIA L4, 32 vCPUs, x86_64), in the cheapest us-east region and zone; the Graviton benchmark is skipped.
+  - Why: on CPU the update is 76-80% of an iteration, two thirds of it convolution backward. CPU-only Linux reached 135-180 updates/h in the container test, so a Graviton would likely miss the 250/h floor.
+  - $300 should last about 10 days.
+- *Setup for x86 + CUDA:*
+  - AWS's Deep Learning Base GPU image (NVIDIA driver installed).
+  - PyPI's CUDA torch, with a fallback to the cu128 and then cu126 builds if the driver is older than the wheel's CUDA.
+  - `CLASH_DEVICE=cuda`, workers started with `spawn`, `OMP_NUM_THREADS=2`.
+  - A GPU gate at boot: `nvidia-smi` and torch must both see the L4.
+  - The code is branch `cloud/gpu-fix2` (626e502): `update/live-sync` plus fix 2 and its equivalence tool, as the user asked for the benchmark. The Mac's live run is unchanged.
+- *The paid benchmark:*
+  1. CUDA checks aimed at the Mac GPU's three bugs (TODO L11): the same batch and weights through one update at lr 0 on CPU and CUDA; CUDA log-probs against the CPU-sampled ones (max |ratio-1| < 1e-3); no skipped minibatch, with TF32 on and off; forward parity; draws inside the mask.
+  2. 30 minutes of 16 x 250 on CUDA with fix 2, measuring updates/h and the faults.
+  3. The seed check.
+  4. The profiler.
+
+  It ends with a GO / NO-GO.
+- *Go/no-go (the user):* at least 250 updates/h and zero faults.
+- *Cost guards (the user):*
+  - Alerts at 20/50/80% of $300.
+  - A hard stop after 10 days (240 h) of total training-instance runtime. It is enforced on the instance by `spot_guard.sh` against `RUNTIME.json` (pause, group to 0, shutdown) and at boot, with an AWS-side backstop: `aws_setup.sh train` schedules the group to 0 when the remaining runtime would run out.
+  - A spot price ceiling of $1.20/h keeps 240 h plus about $10 of fixed costs under $300. Above it, AWS does not launch or interrupts.
+- The IAM user policy gained `autoscaling:PutScheduledUpdateGroupAction`, `DeleteScheduledAction` and `DescribeScheduledActions`, for the scheduled stop.
+- Nothing launches without the user's OK and the GPU quota. Tonight's Mac run is not touched.
+- *The x86 container test* (free; Rosetta, 6 CPUs, no GPU) passed everything it can reach:
+  - the x86 build;
+  - the C++ suite;
+  - restore, strict resume and sync;
+  - the runtime cap firing (a clean pause, the group to 0, the email);
+  - the CPU-against-CPU control of `cuda_checks.py` (exact agreement);
+  - the benchmark's mechanics.
+
+  Two x86-only Python failures are explained and allowed:
+  - 1-ulp BLAS rounding in the checkpoint-migration tool's exact-zero check;
+  - a 1-in-70 flaky test, TODO 28.
+
+  CUDA itself is checked first thing on the paid instance.

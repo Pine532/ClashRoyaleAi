@@ -416,6 +416,12 @@ size, so the first two items gate any training.
     - Proposed: seed each worker's torch, numpy and stdlib generators from its `scenario_seed`.
       This changes only seeded runs. `rollout_equivalence.py` works around it by replaying
       recorded env outputs.
+28. **`test_the_action_space_is_NOT_empty_below_the_bankruptcy_floor` is flaky, 1 in 70 (found 2026-12-07).**
+    - It deals an unseeded opening hand of the 2.6 deck, and 1 hand in C(8,4) = 70 holds only the four
+      cards costing more than 2 elixir. It failed once in the x86 container's suite and passed 3 of 3
+      alone.
+    - Proposed: set the hand explicitly (`set_hand_for_team`), or assert on the deck's costs. Until
+      then the cloud allows it (tools/cloud/cloud.conf).
 
 ---
 
