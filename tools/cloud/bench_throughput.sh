@@ -15,6 +15,8 @@
 # Part 2 (about 12 min): the per-build seed check. Seeded deals differ between the Mac's
 #   libc++ and Linux's libstdc++ (UPSTREAM item 36), so cloud benchmark rows are a fresh
 #   sample, not the Mac's games replayed. Copies with known Mac scores are re-measured here.
+# Part 3 (about 3 min, the user's addition 2026-12-06): runs/tools_scratch/profile_update.py on this CPU at
+#   the sweep's best thread count, so a miss against the 250 updates/h floor comes with where the time went.
 # Result: runs/CLOUD_BENCH.md, uploaded to S3 and emailed.
 set -u
 . /etc/clash-cloud.env
@@ -81,6 +83,10 @@ nice -n 19 venv/bin/python -u runs/tools_scratch/bench.py "$REPO" "$START" "$DEC
 nice -n 19 venv/bin/python -u runs/tools_scratch/bench.py "$REPO" "$LATE" "$DECK" 200 "$R/late_r10" "$R/rows.md" --rung 10 > "$R/late_r10.json" 2> "$R/late_r10.err"
 nice -n 19 venv/bin/python -u runs/tools_scratch/h2h.py "$REPO" "$START" "$START" "$DECK" 200 "$R/null_h2h" "$R/h2h.md" > "$R/null_h2h.json" 2> "$R/null_h2h.err"
 
+# Part 3: where one iteration's time goes here (scratch copy; the harness asserts it never touches the run).
+timeout 900 venv/bin/python -u runs/tools_scratch/profile_update.py "$B/profile" cpu --threads "$BEST_T" --iters 2 --ops \
+    > "$B/profile.txt" 2>&1 || echo "(the profiler failed or timed out; full output in results/bench/profile.txt)" >> "$B/profile.txt"
+
 venv/bin/python - "$B" "$OUT" "$ITYPE" "$AZ" "${PRICE:-unknown}" "$(tr '\n' ' ' < "$B/arms.txt")" "$WARMUP_SECONDS" <<'EOF'
 import json, os, sys
 B, out, itype, az, price, arms, warm = sys.argv[1:8]; warm = int(warm)
@@ -122,6 +128,14 @@ for name, label, mac in (("start_r10.json", "start copy, rung 10", "144/200"), (
 open(out, "w").write("\n".join(L) + "\n")
 print("\n".join(L))
 EOF
+{
+    echo; echo "## Where one iteration's time goes on this machine (CPU, $BEST_T threads, 16 x 250)"; echo
+    echo '```'
+    sed -n '/^== cpu, torch threads/,/^updates\/h at this pace/p' "$B/profile.txt"
+    grep "profiler failed" "$B/profile.txt"
+    sed -n '/top operators/,/Self CPU time total/p' "$B/profile.txt" | head -16
+    echo '```'
+} >> "$OUT"
 aws s3 cp --only-show-errors "$OUT" "s3://$BUCKET/results/CLOUD_BENCH.md"
 aws s3 sync --only-show-errors "$B" "s3://$BUCKET/results/bench" --exclude "*.pth" --exclude "*/art/*" --exclude "*/tb/*"
 aws sns publish --topic-arn "$TOPIC_ARN" --subject "clash: cloud benchmark done" --message "$(cat "$OUT")" >/dev/null

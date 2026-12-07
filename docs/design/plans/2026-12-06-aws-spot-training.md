@@ -98,6 +98,10 @@ what is computed.
 - **What each arm reports:** the first 2 minutes are not counted. Each arm reports updates/h,
   games/h, CPU busy, dollars per 1,000 updates and per 100,000 games at the spot price read at
   the start, and the Mac's numbers beside them.
+- **Profile, about 3 minutes (the user's addition, 2026-12-06):** `runs/tools_scratch/profile_update.py` on
+  a scratch copy at the sweep's best thread count. The emailed report then shows where an iteration's time
+  goes on Graviton (rollout against update, and the top torch operators), so a miss against the 250/h
+  floor comes with its cause. On the Mac's CPU, convolution backward was two thirds of the update (TODO 26).
 - **Seed check, about 12 minutes:** seeded deals differ between the Mac's and Linux's C++ libraries,
   so cloud benchmark rows are fresh games, not replays of the Mac's. Four known Mac scores are
   re-measured:
