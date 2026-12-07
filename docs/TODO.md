@@ -391,6 +391,31 @@ size, so the first two items gate any training.
       3. batch the two placement passes into one call;
       4. for CPU-only machines: per-phase thread counts, or channels-last for oneDNN (measure on
          Linux), or a GPU.
+    - Built and measured 2026-12-06 (the user approved fixes 2, 1 and 3 on scratch copies, in the
+      worktree `../ClashRoyaleAi-speed`; none applied to the live run before the 24-hour decision).
+      Proof of identical output: `python_ai/tools/rollout_equivalence.py` replays one recorded set
+      of env outputs through two checkouts and compares fingerprints of every action, buffer row,
+      batch, update statistic, weight and optimizer state. Speed: interleaved MPS runs while the
+      live run shared the Mac, so the gains are relative.
+      - **Fix 2, recommended:** bit-identical on CPU and MPS (branch `speed/rollout-overhead`,
+        commits 12985b9 and 6e8b1fb). Per rollout step, copies back from the GPU 9.2 -> 2.0 and
+        moves to it 12.0 -> 6.0. Updates/h 414 -> 469 and 397 -> 460 in two A/Bs (about +15%).
+      - **Fix 1, not recommended:** built as deferred bookkeeping (each step's shaping, buffer row
+        and hooks run while the workers play the next step). It is bit-identical (cb166ef) but
+        gives no gain: 460 vs 459 updates/h, because the bookkeeping is only 0.05 s per rollout
+        after fix 2. The two-group version would hide the 1.1 s worker wait, but it doubles the
+        small network calls and changes the random order: not built.
+      - **Fix 3, not recommended:** forward and gradients agree only to float32 roundoff. No gain:
+        546/510/474 vs 539/495/469 updates/h. Side branch `speed/fix3-batched-placement`.
+      - Fix 4: skipped unless the run ends up on a CPU-only cloud machine (the user).
+27. **CLASH_SEED does not make a phase-2 run reproducible on the Mac (found 2026-12-06).**
+    - Spawned workers (macOS's default start method, and the cloud venv's) do not inherit the
+      parent's seeds, and `selfplay_env` seeds only its own scenario generator and the engine's
+      deal. Its frozen opponent samples with the worker's unseeded torch generator
+      (`_opponent_action`). Two seeded runs differed at the first observation.
+    - Proposed: seed each worker's torch, numpy and stdlib generators from its `scenario_seed`.
+      This changes only seeded runs. `rollout_equivalence.py` works around it by replaying
+      recorded env outputs.
 
 ---
 
