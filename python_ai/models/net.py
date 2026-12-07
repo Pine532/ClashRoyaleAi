@@ -852,14 +852,44 @@ class MicroRoyaleNet(nn.Module):
                 cycle_feat=None if flat_cycle is None else flat_cycle[active_rows])
             return out.index_copy(0, active_rows, sub)
 
-        place_logits = _placement(card_idx_seq)
+        def _placement_pair(idx_a, idx_b):
+            """Both placement passes (chosen card, coverage card) as ONE call on the two row sets stacked:
+            half the head's launches per minibatch (TODO 26, fix 3). Same layers, same inputs; a batched
+            kernel may round differently from two half batches, so equal to float32 roundoff."""
+            fa, fb = idx_a.reshape(L * B), idx_b.reshape(L * B)
+            if active_rows is None:
+                both = self.placement_given_card(
+                    torch.cat((flat_hx, flat_hx)), torch.cat((flat_embeds, flat_embeds)),
+                    torch.cat((fa, fb)), torch.cat((flat_obs, flat_obs)),
+                    torch.cat((flat_spatial, flat_spatial)), hires_map=torch.cat((flat_hires, flat_hires)),
+                    cycle_feat=None if flat_cycle is None else torch.cat((flat_cycle, flat_cycle)))
+                return both[:L * B], both[L * B:]
+            out_a = flat_hx.new_zeros(L * B, self.placement_cells)
+            out_b = flat_hx.new_zeros(L * B, self.placement_cells)
+            n = active_rows.numel()
+            if n == 0:
+                return out_a, out_b
+            rows = torch.arange(L * B, device=flat_hx.device)
+            joint_a = torch.cat((flat_head, flat_embeds[rows, fa]), dim=-1)
+            joint_b = torch.cat((flat_head, flat_embeds[rows, fb]), dim=-1)
+            r2 = torch.cat((active_rows, active_rows))
+            sub = self.placement_given_card(
+                flat_hx[r2], flat_embeds[r2], torch.cat((fa[active_rows], fb[active_rows])), flat_obs[r2],
+                flat_spatial[r2], hires_map=flat_hires[r2],
+                ctx=torch.cat((self.place_ctx(joint_a)[active_rows], self.place_ctx(joint_b)[active_rows])),
+                ctx_hi=torch.cat((self.place_ctx_hi(joint_a)[active_rows], self.place_ctx_hi(joint_b)[active_rows])),
+                cycle_feat=None if flat_cycle is None else flat_cycle[r2])
+            return out_a.index_copy(0, active_rows, sub[:n]), out_b.index_copy(0, active_rows, sub[n:])
 
         # Optional coverage pass: the placement map of another card on the same
         # state, so unplayed cards keep receiving placement gradient (see
         # rl/coverage.py). Same head, no new parameters.
         extra_logits = None
         if extra_card_idx_seq is not None:
-            extra_logits = _placement(extra_card_idx_seq).view(L, B, -1)
+            place_logits, extra_logits = _placement_pair(card_idx_seq, extra_card_idx_seq)
+            extra_logits = extra_logits.view(L, B, -1)
+        else:
+            place_logits = _placement(card_idx_seq)
 
         out = (card_logits.view(L, B, -1), place_logits.view(L, B, -1),
                 values.view(L, B), aux.view(L, B, -1), (hx, cx), extra_logits)
