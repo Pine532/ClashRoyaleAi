@@ -6,76 +6,142 @@
       "Effect": "Allow",
       "Action": "iam:PassRole",
       "Resource": "arn:aws:iam::*:role/clash-train-role",
-      "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "ec2.amazonaws.com"
+        }
+      }
     },
     {
       "Sid": "CheckThatRoleExists_ReadOnly",
       "Effect": "Allow",
-      "Action": ["iam:GetRole", "iam:GetInstanceProfile"],
-      "Resource": ["arn:aws:iam::*:role/clash-train-role", "arn:aws:iam::*:instance-profile/clash-train-role"]
+      "Action": [
+        "iam:GetRole",
+        "iam:GetInstanceProfile"
+      ],
+      "Resource": [
+        "arn:aws:iam::*:role/clash-train-role",
+        "arn:aws:iam::*:instance-profile/clash-train-role"
+      ]
     },
     {
       "Sid": "ServiceRolesForAutoScalingAndSpot_AwsDefinedPermissions",
       "Effect": "Allow",
       "Action": "iam:CreateServiceLinkedRole",
       "Resource": "*",
-      "Condition": {"StringEquals": {"iam:AWSServiceName": ["autoscaling.amazonaws.com", "spot.amazonaws.com"]}}
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": [
+            "autoscaling.amazonaws.com",
+            "spot.amazonaws.com"
+          ]
+        }
+      }
     },
     {
       "Sid": "EmailAlerts",
       "Effect": "Allow",
-      "Action": ["sns:CreateTopic", "sns:Subscribe", "sns:GetTopicAttributes", "sns:ListSubscriptionsByTopic", "sns:Publish"],
+      "Action": [
+        "sns:CreateTopic",
+        "sns:Subscribe",
+        "sns:GetTopicAttributes",
+        "sns:ListSubscriptionsByTopic",
+        "sns:Publish"
+      ],
       "Resource": "arn:aws:sns:*:*:clash-train-*"
     },
     {
       "Sid": "SpendingAlerts_NoBudgetActions",
       "Effect": "Allow",
-      "Action": ["budgets:ModifyBudget", "budgets:ViewBudget"],
+      "Action": [
+        "budgets:ModifyBudget",
+        "budgets:ViewBudget"
+      ],
       "Resource": "arn:aws:budgets::*:budget/clash-train"
     },
     {
       "Sid": "HeartbeatAlarm_ItsOnlyActionIsTheAlertTopic",
       "Effect": "Allow",
-      "Action": ["cloudwatch:PutMetricAlarm", "cloudwatch:EnableAlarmActions", "cloudwatch:DisableAlarmActions"],
+      "Action": [
+        "cloudwatch:PutMetricAlarm",
+        "cloudwatch:EnableAlarmActions",
+        "cloudwatch:DisableAlarmActions"
+      ],
       "Resource": "arn:aws:cloudwatch:*:*:alarm:clash-train-*",
-      "Condition": {"ForAllValues:StringLike": {"cloudwatch:AlarmActions": "arn:aws:sns:*:*:clash-train-*"}}
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "cloudwatch:AlarmActions": "arn:aws:sns:*:*:clash-train-*"
+        }
+      }
     },
     {
       "Sid": "ReadMetricsAndAlarms",
       "Effect": "Allow",
-      "Action": ["cloudwatch:DescribeAlarms", "cloudwatch:GetMetricData", "cloudwatch:ListMetrics"],
+      "Action": [
+        "cloudwatch:DescribeAlarms",
+        "cloudwatch:GetMetricData",
+        "cloudwatch:ListMetrics"
+      ],
       "Resource": "*"
     },
     {
       "Sid": "TheOneAutoScalingGroup",
       "Effect": "Allow",
-      "Action": ["autoscaling:CreateAutoScalingGroup", "autoscaling:UpdateAutoScalingGroup", "autoscaling:SetDesiredCapacity"],
+      "Action": [
+        "autoscaling:CreateAutoScalingGroup",
+        "autoscaling:UpdateAutoScalingGroup",
+        "autoscaling:SetDesiredCapacity",
+        "autoscaling:PutScheduledUpdateGroupAction",
+        "autoscaling:DeleteScheduledAction"
+      ],
       "Resource": "arn:aws:autoscaling:*:*:autoScalingGroup:*:autoScalingGroupName/clash-train-asg"
     },
     {
       "Sid": "ReadAutoScaling",
       "Effect": "Allow",
-      "Action": "autoscaling:DescribeAutoScalingGroups",
+      "Action": [
+        "autoscaling:DescribeAutoScalingGroups",
+        "autoscaling:DescribeScheduledActions"
+      ],
       "Resource": "*"
     },
     {
       "Sid": "PauseAndShellFromMacOrPhone_OnTheTrainingInstanceOnly",
       "Effect": "Allow",
-      "Action": ["ssm:SendCommand", "ssm:StartSession"],
+      "Action": [
+        "ssm:SendCommand",
+        "ssm:StartSession"
+      ],
       "Resource": "arn:aws:ec2:*:*:instance/*",
-      "Condition": {"StringEquals": {"ssm:resourceTag/Name": "clash-train"}}
+      "Condition": {
+        "StringEquals": {
+          "ssm:resourceTag/Name": "clash-train"
+        }
+      }
     },
     {
       "Sid": "TheTwoDocumentsThoseUse",
       "Effect": "Allow",
-      "Action": ["ssm:SendCommand", "ssm:StartSession"],
-      "Resource": ["arn:aws:ssm:*::document/AWS-RunShellScript", "arn:aws:ssm:*:*:document/SSM-SessionManagerRunShell"]
+      "Action": [
+        "ssm:SendCommand",
+        "ssm:StartSession"
+      ],
+      "Resource": [
+        "arn:aws:ssm:*::document/AWS-RunShellScript",
+        "arn:aws:ssm:*:*:document/SSM-SessionManagerRunShell"
+      ]
     },
     {
       "Sid": "FollowOwnCommandsAndSessions",
       "Effect": "Allow",
-      "Action": ["ssm:GetCommandInvocation", "ssm:ListCommandInvocations", "ssm:TerminateSession", "ssm:ResumeSession",
-                 "ssm:DescribeSessions", "ssm:DescribeInstanceInformation"],
+      "Action": [
+        "ssm:GetCommandInvocation",
+        "ssm:ListCommandInvocations",
+        "ssm:TerminateSession",
+        "ssm:ResumeSession",
+        "ssm:DescribeSessions",
+        "ssm:DescribeInstanceInformation"
+      ],
       "Resource": "*"
     },
     {
@@ -84,8 +150,12 @@
       "Action": "ec2:CreateTags",
       "Resource": "arn:aws:ec2:*:*:instance/*",
       "Condition": {
-        "StringEquals": {"aws:RequestTag/Name": "clash-train"},
-        "StringNotEquals": {"ec2:CreateAction": "RunInstances"}
+        "StringEquals": {
+          "aws:RequestTag/Name": "clash-train"
+        },
+        "StringNotEquals": {
+          "ec2:CreateAction": "RunInstances"
+        }
       }
     }
   ]

@@ -1,121 +1,145 @@
 #!/bin/bash
-# The 1-hour benchmark, as ubuntu on a bench instance (bootstrap.sh bench). Writes nothing
-# the run owns: every arm trains a scratch copy of the checkpoint, reads the pool through
-# per-file links, and writes its snapshots, TensorBoard and log under ~/bench.
+# The paid GPU benchmark (g6.8xlarge, the user's plan of 2026-12-07), as ubuntu on a bench instance
+# (bootstrap.sh bench). Writes nothing the run owns: every part trains or reads a scratch copy of the
+# checkpoint, reads the pool through per-file links, and writes under ~/bench.
 #
-# Part 1 (about 45 min): the real phase-2 trainer, CPU only.
-#   a. Thread sweep on the Mac's 16 x 250 (3 x 5 min): OMP_NUM_THREADS sets torch's threads in the
-#      learner and every worker. The container test (2026-12-06, 18 cores) measured 42 updates/h at
-#      the default (one thread per core) against 154 at 4 threads: the learner's small matrices
-#      lose more to thread overhead than they gain. It changes how the work is split, not what is
-#      computed.
-#   b. The other shapes at the sweep's best thread count (3 x 10 min). Rows per update = envs x
-#      steps; 40 x 100 and 80 x 50 keep the Mac's 4,000 (python_ai/rl/config.py: "with more envs,
-#      a shorter rollout keeps the update's size"), 64 x 250 is 4x bigger.
-# Part 2 (about 12 min): the per-build seed check. Seeded deals differ between the Mac's
-#   libc++ and Linux's libstdc++ (UPSTREAM item 36), so cloud benchmark rows are a fresh
-#   sample, not the Mac's games replayed. Copies with known Mac scores are re-measured here.
-# Part 3 (about 3 min, the user's addition 2026-12-06): runs/tools_scratch/profile_update.py on this CPU at
-#   the sweep's best thread count, so a miss against the 250 updates/h floor comes with where the time went.
-# Result: runs/CLOUD_BENCH.md, uploaded to S3 and emailed.
+# Part 1 (about 5 min): checks. A short recording of real env outputs (rollout_equivalence.py record),
+#   then tools/cloud/cuda_checks.py on it: the same batch and weights through one update at lr 0 on
+#   CPU and CUDA (losses, CUDA log-probs against the CPU-sampled ones, skipped minibatches), forward
+#   parity, and draws inside the mask: the three ways the Mac's GPU went wrong (TODO L11).
+# Part 2 (BENCH_RUN_SECONDS, default 30 min): the Mac's 16 x 250 on CUDA with fix 2 (the code is
+#   branch cloud/gpu-fix2), CLOUD_TRAIN_ENV's settings. Updates/h and games/h after a 2-minute
+#   warm-up, and the faults: non-finite skips, non-finite sampled log-probs, NaN losses, Tracebacks.
+# Part 3 (about 12 min): the per-build seed check. Seeded deals differ between the Mac's libc++ and
+#   Linux's libstdc++ (UPSTREAM item 36), so cloud benchmark rows are a fresh sample; copies with
+#   known Mac scores are re-measured.
+# Part 4 (about 3 min, the user's addition 2026-12-06): runs/tools_scratch/profile_update.py on CUDA.
+# Verdict (the user's go/no-go, 2026-12-07): GO only with at least 250 updates/h AND zero faults
+# (the run's counters, the checks' findings). Result: runs/CLOUD_BENCH.md, uploaded and emailed.
 set -u
-. /etc/clash-cloud.env
+. /opt/clash/cloud.conf
+. /etc/clash-cloud.env                    # instance values win over the defaults
 export AWS_DEFAULT_REGION="$REGION"
-SWEEP_THREADS="${BENCH_SWEEP_THREADS:-2 4 8}"
-SWEEP_SECONDS="${BENCH_SWEEP_SECONDS:-360}"
-SHAPES="${BENCH_SHAPES:-40x100 80x50 64x250}"
-ARM_SECONDS="${BENCH_ARM_SECONDS:-540}"
+RUN_SECONDS="${BENCH_RUN_SECONDS:-1800}"
+DEVICE="${BENCH_DEVICE:-cuda}"           # the container test runs the mechanics on cpu
+SEED_CHECK="${BENCH_SEED_CHECK:-1}"      # the container test skips it (4 x 200 games under emulation)
 WARMUP_SECONDS=120                       # startup and the first update are not counted
+FLOOR=250
 B="$HOME/bench"; mkdir -p "$B"; cd "$REPO" || exit 1
 OUT="$REPO/runs/CLOUD_BENCH.md"
 CK="$REPO/runs/checkpoints/minigiant_p2_selfplay.pth"
+ENVF="$REPO/runs/minigiant_p2.env"; DECKS="$REPO/runs/pools/minigiant/batch_4.json"
 SHIM='import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])'
 TOKEN=$(curl -s --max-time 2 -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 600")
 md() { curl -s --max-time 2 -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
 ITYPE=$(md instance-type); AZ=$(md placement/availability-zone)
 PRICE=$(aws ec2 describe-spot-price-history --instance-types "$ITYPE" --availability-zone "$AZ" \
         --product-descriptions "Linux/UNIX" --max-items 1 --query 'SpotPriceHistory[0].SpotPrice' --output text 2>/dev/null)
+for kv in $CLOUD_TRAIN_ENV; do export "$kv"; done
+export CLASH_DEVICE="$DEVICE"
+mkdir -p "$B/pool"; for f in "$REPO"/historical_checkpoints/*.pth; do ln -sf "$f" "$B/pool/"; done
 
-# run_arm LABEL ENVS STEPS THREADS SECONDS: one scratch training run, sampled every 20 s.
-run_arm() {
-    local label=$1 envs=$2 steps=$3 threads=$4 secs=$5 D="$B/$1"
-    mkdir -p "$D/ckpt" "$D/art/historical_checkpoints"
-    cp "$CK" "$D/ckpt/minigiant_p2_selfplay.pth"
-    for f in "$REPO"/historical_checkpoints/*.pth; do ln -sf "$f" "$D/art/historical_checkpoints/"; done
-    (
-        set -a; . runs/minigiant_p2.env; set +a
-        export CLASH_DECK_POOL="$REPO/runs/pools/minigiant/batch_4.json" CLASH_DEVICE=cpu OMP_NUM_THREADS=$threads \
-               CLASH_NUM_ENVS=$envs CLASH_UPDATE_TIMESTEP=$steps CLASH_WEIGHTS="$D/ckpt/minigiant_p2.pth" \
-               CLASH_LOGDIR="$D/tb" CLASH_ARTIFACT_DIR="$D/art" PYTHONDONTWRITEBYTECODE=1
-        exec venv/bin/python -c "$SHIM" venv/bin/python -u python_ai/trainers/train_selfplay.py > "$D/out.log" 2> "$D/err.log"
-    ) &
-    local PID=$! T0; T0=$(date +%s); mpstat 20 > "$D/cpu.txt" & local MP=$!
-    echo "$label $envs $steps $threads" > "$D/arm.txt"; : > "$D/samples.csv"
-    while [ $(( $(date +%s) - T0 )) -lt "$secs" ]; do
-        sleep 20
-        local ep; ep=$(grep -h "^Episodes: " "$D/out.log" | tail -1 | awk '{print $2}')
-        echo "$(( $(date +%s) - T0 )),$(grep -c 'Update @' "$D/out.log"),${ep:-0}" >> "$D/samples.csv"
-    done
-    kill -INT $PID; wait $PID; kill $MP
-    echo "$label" >> "$B/arms.txt"
-}
-# updates/h of an arm after its warm-up (the same rule as the summary below).
-rate() { python3 -c "
-import sys; r=[tuple(map(int,l.split(','))) for l in open('$B/$1/samples.csv') if l.strip()]
-r=[x for x in r if x[0]>=$WARMUP_SECONDS and x[1]>=1]
-print(0 if len(r)<2 else (r[-1][1]-r[0][1])*3600/(r[-1][0]-r[0][0]))"; }
+# Part 1: the checks.
+EQ="venv/bin/python -u python_ai/tools/rollout_equivalence.py"
+$EQ record --repo "$REPO" --checkpoint "$CK" --pool "$B/pool" --env-file "$ENVF" --deck-pool "$DECKS" \
+    --out "$B/rec.pkl" --device cpu --iters 2 --envs 4 --steps 50 > "$B/record.log" 2>&1
+if [ "$DEVICE" = cuda ]; then
+    venv/bin/python -u /opt/clash/cuda_checks.py --repo "$REPO" --checkpoint "$CK" --pool "$B/pool" --env-file "$ENVF" \
+        --deck-pool "$DECKS" --recording "$B/rec.pkl" --out "$B/cuda_checks.json" > "$B/cuda_checks.txt" 2>&1
+    CHECKS="$(grep '^CUDA CHECKS:' "$B/cuda_checks.txt" || echo 'CUDA CHECKS: did not finish (see results/bench/cuda_checks.txt)')"
+else
+    CHECKS="CUDA CHECKS: skipped (BENCH_DEVICE=$DEVICE)"
+fi
 
-: > "$B/arms.txt"
-BEST_T=""; BEST_R=0
-for t in $SWEEP_THREADS; do
-    run_arm "16x250-t$t" 16 250 "$t" "$SWEEP_SECONDS"
-    r=$(rate "16x250-t$t"); if python3 -c "import sys; sys.exit(0 if $r > $BEST_R else 1)"; then BEST_R=$r; BEST_T=$t; fi
+# Part 2: throughput and faults, on a scratch copy.
+D="$B/run"; mkdir -p "$D/ckpt" "$D/art/historical_checkpoints"
+cp "$CK" "$D/ckpt/minigiant_p2_selfplay.pth"
+for f in "$B"/pool/*.pth; do ln -sf "$(readlink -f "$f")" "$D/art/historical_checkpoints/"; done
+(
+    set -a; . "$ENVF"; set +a
+    export CLASH_DECK_POOL="$DECKS" CLASH_WEIGHTS="$D/ckpt/minigiant_p2.pth" CLASH_LOGDIR="$D/tb" \
+           CLASH_ARTIFACT_DIR="$D/art" PYTHONDONTWRITEBYTECODE=1
+    exec venv/bin/python -c "$SHIM" venv/bin/python -u python_ai/trainers/train_selfplay.py > "$D/out.log" 2>&1
+) &
+PID=$!; T0=$(date +%s); : > "$D/samples.csv"
+nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader -l 20 > "$D/gpu.txt" 2>/dev/null & NV=$!
+mpstat 20 > "$D/cpu.txt" & MP=$!
+while [ $(( $(date +%s) - T0 )) -lt "$RUN_SECONDS" ] && kill -0 $PID 2>/dev/null; do
+    sleep 20
+    ep=$(grep -h "^Episodes: " "$D/out.log" | tail -1 | awk '{print $2}')
+    echo "$(( $(date +%s) - T0 )),$(grep -c 'Update @' "$D/out.log"),${ep:-0}" >> "$D/samples.csv"
 done
-BEST_T=${BEST_T:-4}
-for shape in $SHAPES; do run_arm "$shape-t$BEST_T" "${shape%x*}" "${shape#*x}" "$BEST_T" "$ARM_SECONDS"; done
+ALIVE_AT_END=0; kill -0 $PID 2>/dev/null && ALIVE_AT_END=1
+kill -INT $PID 2>/dev/null; wait $PID; kill $NV $MP 2>/dev/null
 
-# Part 2: the seed check (scratch rows; the run's PROGRESS files are not touched).
-R="$B/rebaseline"; mkdir -p "$R"; DECK=$(grep ^CLASH_DECK= runs/minigiant_p2.env | cut -d= -f2)
-export OMP_NUM_THREADS=$BEST_T
+# Part 3: the seed check (scratch rows; the run's PROGRESS files are not touched).
+R="$B/rebaseline"; mkdir -p "$R"; DECK=$(grep ^CLASH_DECK= "$ENVF" | cut -d= -f2)
 START="$REPO/runs/ab_floor/control_u600.pth"; LATE="$REPO/runs/bench/20261123-1141-p2/frozen.pth"
+if [ "$SEED_CHECK" = 1 ]; then
 nice -n 19 venv/bin/python -u runs/tools_scratch/bench.py "$REPO" "$START" "$DECK" 200 "$R/start_r10" "$R/rows.md" --rung 10 > "$R/start_r10.json" 2> "$R/start_r10.err"
 nice -n 19 venv/bin/python -u runs/tools_scratch/bench.py "$REPO" "$START" "$DECK" 200 "$R/start_r3" "$R/rows.md" > "$R/start_r3.json" 2> "$R/start_r3.err"
 nice -n 19 venv/bin/python -u runs/tools_scratch/bench.py "$REPO" "$LATE" "$DECK" 200 "$R/late_r10" "$R/rows.md" --rung 10 > "$R/late_r10.json" 2> "$R/late_r10.err"
 nice -n 19 venv/bin/python -u runs/tools_scratch/h2h.py "$REPO" "$START" "$START" "$DECK" 200 "$R/null_h2h" "$R/h2h.md" > "$R/null_h2h.json" 2> "$R/null_h2h.err"
+fi
 
-# Part 3: where one iteration's time goes here (scratch copy; the harness asserts it never touches the run).
-timeout 900 venv/bin/python -u runs/tools_scratch/profile_update.py "$B/profile" cpu --threads "$BEST_T" --iters 2 --ops \
-    > "$B/profile.txt" 2>&1 || echo "(the profiler failed or timed out; full output in results/bench/profile.txt)" >> "$B/profile.txt"
+# Part 4: where one iteration's time goes here.
+timeout 900 venv/bin/python -u runs/tools_scratch/profile_update.py "$B/profile" "$DEVICE" --iters 2 --ops \
+    --checkpoint "$CK" --pool "$B/pool" > "$B/profile.txt" 2>&1 || echo "(the profiler failed or timed out)" >> "$B/profile.txt"
 
-venv/bin/python - "$B" "$OUT" "$ITYPE" "$AZ" "${PRICE:-unknown}" "$(tr '\n' ' ' < "$B/arms.txt")" "$WARMUP_SECONDS" <<'EOF'
-import json, os, sys
-B, out, itype, az, price, arms, warm = sys.argv[1:8]; warm = int(warm)
-price_f = float(price) if price not in ("unknown", "None", "") else None
-L = [f"# Cloud benchmark: {itype} ({az}), spot ${price}/h at the start", "",
-     "Mac reference (16 x 250): MPS 446 updates/h and 13,467 games/h (phase 2, 16.8 h, 2026-11-22/23); "
-     "CPU only about 180 updates/h and 5,500 games/h (7-minute probe, 2026-12-06).", "",
-     "The user's rules (DECISIONS 2026-12-06): keep 16 x 250 unless 40 x 100 or 80 x 50 is at least 25% faster; "
-     "no 64 x 250 before the 24-hour decision; no long run if the best is under 250 updates/h.", "",
-     "| Envs x steps | Threads | Rows/update | Updates/h | Games/h | Games/update | CPU busy | $ per 1,000 updates | $ per 100k games |",
-     "|---|---|---|---|---|---|---|---|---|"]
-for arm in arms.split():
-    rows = [tuple(map(int, l.split(","))) for l in open(os.path.join(B, arm, "samples.csv")) if l.strip()]
-    rows = [r for r in rows if r[0] >= warm and r[1] >= 1]
-    if len(rows) < 2 or rows[-1][1] == rows[0][1]:
-        L.append(f"| {arm} | | | no measurable update after the warm-up | | | | | |"); continue
+venv/bin/python - "$B" "$OUT" "${ITYPE:-?}" "${AZ:-?}" "${PRICE:-unknown}" "$WARMUP_SECONDS" "$FLOOR" "$CHECKS" "$ALIVE_AT_END" "$RUN_SECONDS" "$SEED_CHECK" <<'EOF'
+import json, os, re, sys
+B, out, itype, az, price, warm, floor, checks, alive, run_s, seed_check = sys.argv[1:12]
+warm, floor, alive, run_s = int(warm), int(floor), alive == "1", int(run_s)
+price_f = float(price) if re.fullmatch(r"[0-9.]+", price or "") else None
+log = open(os.path.join(B, "run", "out.log"), errors="replace").read()
+rows = [tuple(map(int, l.split(","))) for l in open(os.path.join(B, "run", "samples.csv")) if l.strip()]
+rows = [r for r in rows if r[0] >= warm and r[1] >= 1]
+uph = gph = None
+if len(rows) >= 2 and rows[-1][1] > rows[0][1]:
     (t0, u0, e0), (t1, u1, e1) = rows[0], rows[-1]
     uph, gph = (u1 - u0) * 3600 / (t1 - t0), (e1 - e0) * 3600 / (t1 - t0)
-    idle = [float(l.split()[-1]) for l in open(os.path.join(B, arm, "cpu.txt")) if l.strip() and l.split()[-1].replace(".", "").isdigit()]
-    busy = f"{100 - sum(idle) / len(idle):.0f}%" if idle else "?"
-    _, e, s, th = open(os.path.join(B, arm, "arm.txt")).read().split()
-    c1k = f"{price_f * 1000 / uph:.2f}" if price_f else "?"
-    c100k = f"{price_f * 100000 / gph:.2f}" if price_f and gph else "?"
-    L.append(f"| {e} x {s} | {th} | {int(e) * int(s):,} | {uph:.0f} | {gph:,.0f} | {(e1 - e0) / max(1, u1 - u0):.1f} | {busy} | {c1k} | {c100k} |")
-L += ["", "## Seed check (Mac scores from runs/PROGRESS_MINIGIANT_P2*.md and runs/ab_floor)", "",
+updates = log.count(">> Update @")
+faults = {
+    "non-finite minibatch skips": log.count("non-finite minibatch"),
+    "non-finite sampled log-probs": log.count("non-finite log-prob for a sampled action"),
+    "NaN or inf in an update line": sum(1 for l in log.splitlines() if "Update @" in l and re.search(r"\b(nan|inf)\b", l)),
+    "Tracebacks before the stop": log.split(">>> Interrupted")[0].count("Traceback"),
+    "trainer gone before the end": 0 if alive else 1,
+}
+checks_ok = checks.startswith("CUDA CHECKS: PASS")
+fault_total = sum(faults.values()) + (0 if checks_ok or "skipped" in checks else 1)
+go = uph is not None and uph >= floor and fault_total == 0
+def avg(path, col):
+    vals = []
+    for l in open(path, errors="replace"):
+        parts = [p.strip().rstrip(" %MiB") for p in l.split(",")] if "," in l else l.split()
+        try:
+            vals.append(float(parts[col]))
+        except (ValueError, IndexError):
+            pass
+    return sum(vals) / len(vals) if vals else None
+gpu_util = avg(os.path.join(B, "run", "gpu.txt"), 0) if os.path.exists(os.path.join(B, "run", "gpu.txt")) else None
+idle = avg(os.path.join(B, "run", "cpu.txt"), -1)
+L = [f"# Cloud benchmark: {itype} ({az}), spot ${price}/h at the start", "",
+     f"**Verdict: {'GO' if go else 'NO-GO'}** (the user's rule: at least {floor} updates/h and zero faults).", "",
+     "Mac reference (16 x 250): MPS 446 updates/h over phase 2's 16.8 h; with fix 2, MPS measured about +15% "
+     "in interleaved A/Bs (TODO 26).", "",
+     f"| Measure | Value |", "|---|---|",
+     f"| Updates/h (16 x 250, fix 2, after a {warm // 60}-min warm-up) | {uph:.0f} |" if uph else "| Updates/h | no measurable update |",
+     f"| Games/h | {gph:,.0f} |" if gph else "| Games/h | - |",
+     f"| Updates in the {run_s // 60}-min run | {updates} |",
+     f"| GPU busy (nvidia-smi, mean) | {gpu_util:.0f}% |" if gpu_util is not None else "| GPU busy | - |",
+     f"| CPU busy (mpstat, mean) | {100 - idle:.0f}% |" if idle is not None else "| CPU busy | - |"]
+if price_f and uph:
+    L.append(f"| $ per 1,000 updates at ${price_f}/h | {price_f * 1000 / uph:.2f} |")
+    L.append(f"| Updates in 10 days at this pace | {uph * 240:,.0f} |")
+L += ["", "## Faults (all must be 0)", "", "| Fault | Count |", "|---|---|"]
+L += [f"| {k} | {v} |" for k, v in faults.items()]
+L += [f"| CUDA checks | {checks} |", ""]
+L += ["## Seed check (Mac scores from runs/PROGRESS_MINIGIANT_P2*.md and runs/ab_floor)", "",
       "| Copy | Benchmark | Mac | Cloud |", "|---|---|---|---|"]
 def res(name):
     try:
-        # The result is the last stdout line that is a JSON object (progress lines come before it).
         lines = [l for l in open(os.path.join(B, "rebaseline", name)).read().splitlines() if l.startswith("{")]
         return json.loads(lines[-1])
     except Exception as exc:
@@ -123,19 +147,25 @@ def res(name):
 for name, label, mac in (("start_r10.json", "start copy, rung 10", "144/200"), ("start_r3.json", "start copy, rung 3", "181/200"),
                          ("late_r10.json", "Mon 11:41 copy, rung 10", "116/200"), ("null_h2h.json", "start vs itself, head-to-head", "0.535")):
     r = res(name)
-    cloud = (f"{r['score']:.3f}" if "score" in r and "h2h" in name else f"{r.get('wins')}/{r.get('n')}") if "error" not in r else r["error"]
+    cloud = ("skipped" if seed_check != "1" else
+             (f"{r['score']:.3f}" if "h2h" in name else f"{r.get('wins')}/{r.get('n')}") if "error" not in r else r["error"])
     L.append(f"| {label.split(',')[0]} | {label.split(', ')[1]} | {mac} | {cloud} |")
 open(out, "w").write("\n".join(L) + "\n")
 print("\n".join(L))
 EOF
 {
-    echo; echo "## Where one iteration's time goes on this machine (CPU, $BEST_T threads, 16 x 250)"; echo
+    echo; echo "## CUDA checks (tools/cloud/cuda_checks.py)"; echo; echo '```'
+    if [ -f "$B/cuda_checks.txt" ]; then
+        sed -n '/"update_at_lr0"/,/"sampling"/p' "$B/cuda_checks.txt" | head -60; tail -1 "$B/cuda_checks.txt"
+    else
+        echo "$CHECKS"
+    fi
     echo '```'
-    sed -n '/^== cpu, torch threads/,/^updates\/h at this pace/p' "$B/profile.txt"
-    grep "profiler failed" "$B/profile.txt"
+    echo; echo "## Where one iteration's time goes on this machine ($DEVICE, 16 x 250)"; echo; echo '```'
+    sed -n '/^== .*, torch threads/,/^updates\/h at this pace/p' "$B/profile.txt"; grep "profiler failed" "$B/profile.txt"
     sed -n '/top operators/,/Self CPU time total/p' "$B/profile.txt" | head -16
     echo '```'
 } >> "$OUT"
 aws s3 cp --only-show-errors "$OUT" "s3://$BUCKET/results/CLOUD_BENCH.md"
-aws s3 sync --only-show-errors "$B" "s3://$BUCKET/results/bench" --exclude "*.pth" --exclude "*/art/*" --exclude "*/tb/*"
-aws sns publish --topic-arn "$TOPIC_ARN" --subject "clash: cloud benchmark done" --message "$(cat "$OUT")" >/dev/null
+aws s3 sync --only-show-errors "$B" "s3://$BUCKET/results/bench" --exclude "*.pth" --exclude "*/art/*" --exclude "*/tb/*" --exclude "pool/*" --exclude "*.pkl"
+aws sns publish --topic-arn "$TOPIC_ARN" --subject "clash: GPU benchmark $(grep -o 'Verdict: [A-Z-]*' "$OUT" | head -1)" --message "$(cat "$OUT")" >/dev/null

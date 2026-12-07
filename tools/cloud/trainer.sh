@@ -4,8 +4,8 @@
 # watchdog keeps calling. systemd starts it with SIGINT at its default, and
 # stops it with SIGINT to this process only (KillMode=mixed), so a stop saves.
 set -u
-. /etc/clash-cloud.env                    # REPO, REGION, ...
 . /opt/clash/cloud.conf                   # CLOUD_TRAIN_ENV
+. /etc/clash-cloud.env                    # REPO, REGION, ...; an instance value (the container test's) wins
 cd "$REPO" || exit 1
 CK="$REPO/runs/checkpoints/minigiant_p2_selfplay.pth"
 # Without its checkpoint the trainer would start from scratch and delete its TensorBoard folder.

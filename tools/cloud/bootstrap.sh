@@ -17,8 +17,9 @@
 # group to 0 before shutting down: a failing boot must not relaunch forever.
 set -uo pipefail
 MODE="${1:?train or bench}"
-. /etc/clash-cloud.env                    # BUCKET, REGION, TOPIC_ARN, ASG (written by the user data)
 . /opt/clash/cloud.conf
+. /etc/clash-cloud.env                    # BUCKET, REGION, TOPIC_ARN, ASG, EXPECT_GPU (the user data); wins over the defaults
+EXPECT_GPU="${EXPECT_GPU:-1}"             # 0 only in the container test, which has no GPU
 export AWS_DEFAULT_REGION="$REGION"
 LOGF=/var/log/clash-bootstrap.log
 exec > >(tee -a "$LOGF") 2>&1
@@ -41,15 +42,15 @@ fail() {
 }
 
 step "1. packages"
-# A benchmark instance ends itself whatever happens: setup (about 30 min) + 1 h + margin.
-[ "$MODE" = bench ] && shutdown -h +150
+# A benchmark instance ends itself whatever happens: setup (about 35 min) + about 55 min + margin.
+[ "$MODE" = bench ] && shutdown -h +180
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q && apt-get install -yq build-essential cmake ninja-build git jq unzip curl sysstat tzdata rsync \
     || fail "apt-get"
 timedatectl set-timezone America/New_York 2>/dev/null || ln -sf /usr/share/zoneinfo/America/New_York /etc/localtime
 [ "$(date +%Z)" = EST ] || [ "$(date +%Z)" = EDT ] || fail "time zone not set (the watchdog's grid is local time)"
 if ! command -v aws >/dev/null; then
-    curl -sSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o /tmp/awscli.zip && unzip -q /tmp/awscli.zip -d /tmp \
+    curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscli.zip && unzip -q /tmp/awscli.zip -d /tmp \
         && /tmp/aws/install || fail "AWS CLI install"
 fi
 
@@ -80,6 +81,24 @@ install -o "$U" -g "$U" -m 644 /opt/clash/clash_spawn_default.py "$SITE/" \
 [ "$(as_u "venv/bin/python -c 'import multiprocessing as m; print(m.get_start_method())'" | tail -1)" = spawn ] || fail "spawn default not in effect"
 as_u "venv/bin/pip install -q . && venv/bin/pip install -q -r python_ai/requirements.txt pytest==9.2.0" || fail "pip install (engine or requirements)"
 as_u "venv/bin/python tools/audit/verify_pyd.py" || fail "verify_pyd.py"
+
+# The GPU: the image's NVIDIA driver, and torch able to use it. PyPI's x86_64 torch is a CUDA build;
+# if its CUDA runtime is newer than the driver supports, the same torch version from an older CUDA
+# index is tried (cu128, then cu126) before giving up.
+if [ "$EXPECT_GPU" = 1 ]; then
+    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || fail "no NVIDIA driver (nvidia-smi)"
+    cuda_ok() { as_u "venv/bin/python -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)'"; }
+    if ! cuda_ok; then
+        TV=$(grep -E '^torch==' "$REPO/python_ai/requirements.txt" | cut -d= -f3)
+        for idx in cu128 cu126; do
+            step "torch $TV cannot reach the GPU; trying the $idx build"
+            as_u "venv/bin/pip install -q --force-reinstall torch==$TV --index-url https://download.pytorch.org/whl/$idx \
+                  && venv/bin/pip install -q -r python_ai/requirements.txt" && cuda_ok && break
+        done
+        cuda_ok || fail "torch cannot use the GPU (see the driver above and the CUDA build of torch)"
+    fi
+    as_u "venv/bin/python -c 'import torch; print(\"torch\", torch.__version__, \"CUDA\", torch.version.cuda, torch.cuda.get_device_name(0))'"
+fi
 
 step "3. tests"
 # The venv's Python 3.11 for pybind11, as the README's activated venv gives on the Mac: Ubuntu's own
@@ -124,6 +143,13 @@ if [ "$MODE" = bench ]; then
 fi
 
 step "5. train"
+# The runtime cap (the user, 2026-12-07): total training-instance time across every machine, kept in
+# s3://BUCKET/state/RUNTIME.json by sync_state.sh and enforced by spot_guard.sh. A boot past it stops here.
+mkdir -p /var/lib/clash
+aws s3 cp --only-show-errors "s3://$BUCKET/state/RUNTIME.json" /tmp/runtime.json 2>/dev/null || echo '{"total_s": 0}' > /tmp/runtime.json
+USED=$(jq -r '.total_s // 0' /tmp/runtime.json); LIMIT=$(( RUNTIME_LIMIT_HOURS * 3600 ))
+echo "$USED" > /var/lib/clash/runtime_base
+[ "${USED%.*}" -lt "$LIMIT" ] || fail "the runtime cap is used up ($(( ${USED%.*} / 3600 )) h of $RUNTIME_LIMIT_HOURS h)"
 W="$REPO/runs/tools_scratch/phase2_watchdog.py"
 if as_u "venv/bin/python -c \"import json,sys;sys.exit(0 if json.load(open('runs/minigiant_p2.watchdog.json')).get('halted') else 1)\""; then
     fail "the watchdog state is halted (a fault on the last machine): resume only by hand"

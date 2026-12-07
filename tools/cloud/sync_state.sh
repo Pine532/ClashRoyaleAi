@@ -10,6 +10,7 @@
 #   email for every new benchmark row and every new watchdog note.
 set -u
 KIND="${1:-periodic}"
+. /opt/clash/cloud.conf
 . /etc/clash-cloud.env
 export AWS_DEFAULT_REGION="$REGION"
 exec 8>/run/clash-sync.lock; flock 8
@@ -44,13 +45,21 @@ cat > "$STAGE/manifest.json" <<EOF
 EOF
 q cp "$STAGE/manifest.json" "$S/MANIFEST.json"
 
+# The runtime cap's clock: total training-instance time across every machine (the base read at boot,
+# plus this machine's uptime, which billing also counts). spot_guard.sh stops the run when it is up.
+BASE=$(cat /var/lib/clash/runtime_base 2>/dev/null || echo 0)
+RUNTIME=$(( ${BASE%.*} + $(cut -d' ' -f1 /proc/uptime | cut -d. -f1) ))
+echo "{\"total_s\": $RUNTIME, \"limit_s\": $(( RUNTIME_LIMIT_HOURS * 3600 )), \"updated\": $NOW, \"instance\": \"$IID\"}" > "$STAGE/runtime.json"
+q cp "$STAGE/runtime.json" "$S/RUNTIME.json"
+
 # Heartbeat and progress for the CloudWatch alarm and the phone dashboard.
 systemctl is-active -q clash-trainer && ALIVE=1 || ALIVE=0
 TH=$(echo "$TRAINED" | awk '{ if ($1 + 0 == $1) printf "%.2f", $1 / 3600; else print 0 }')
 aws cloudwatch put-metric-data --namespace Clash --metric-data \
     "MetricName=Heartbeat,Value=1" "MetricName=TrainerRunning,Value=$ALIVE" \
     "MetricName=Episode,Value=${EPISODE:-0}" "MetricName=TrainedHours,Value=$TH" \
-    "MetricName=Updates,Value=$( [ "$UPDATES" = null ] && echo 0 || echo "$UPDATES")" 2>/dev/null
+    "MetricName=Updates,Value=$( [ "$UPDATES" = null ] && echo 0 || echo "$UPDATES")" \
+    "MetricName=RuntimeHours,Value=$(awk "BEGIN{printf \"%.2f\", $RUNTIME/3600}")" 2>/dev/null
 
 # Email what is new since the last sync: benchmark rows and watchdog notes.
 SEEN=/var/lib/clash/seen; mkdir -p "$SEEN"; MSG=""

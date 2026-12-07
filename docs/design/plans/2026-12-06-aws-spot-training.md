@@ -1,137 +1,133 @@
-# Phase 2 on an AWS Graviton spot instance: plan and costs
+# Phase 2 on an AWS GPU spot instance (g6.8xlarge): plan and costs
 
-Status: **plan, nothing launched** (2026-12-06). The scripts are in `tools/cloud/`. Nothing that
-bills per hour starts without the user's OK (`--i-accept-costs`). The user's decisions of 2026-12-06
-are in the last sections and in docs/DECISIONS.md.
+Status: **plan, nothing launched.** The scripts are in `tools/cloud/`, and nothing that bills per hour
+starts without the user's OK (`--i-accept-costs`) and the GPU spot quota.
+
+History:
+- 2026-12-06: written for a Graviton (c8g.16xlarge).
+- 2026-12-07: **the user switched it to a GPU instance for multi-day runs, and dropped the Graviton
+  benchmark.** The container test and the profile below say why. The decisions are at the end and
+  in docs/DECISIONS.md.
 
 ## Goal
 
-The paused Minion Giant phase-2 run (episode 226,659, 16 h 49 min 54 s of phase-2 training)
-continues on a `c8g.16xlarge` spot instance while the Mac is away, with **$300** of AWS credits.
-Spot interruptions are survived without help, and the run can be checked and stopped from a phone.
+The Minion Giant phase-2 run continues on one **g6.8xlarge** while the Mac is away: 1 NVIDIA L4
+(24 GB), 32 vCPUs (16 cores), 128 GiB, x86_64, spot. It runs in whichever us-east region and zone is
+cheapest. **$300 of credits should last about 10 days.** Spot interruptions are survived without
+help, and the run can be checked and stopped from a phone.
 
-## What was measured before writing this
+## Why a GPU (what was measured)
 
-- **The Mac's GPU matters.** Same checkpoint, same config (16 envs x 250 steps):
-  - MPS: 446 updates/h and 13,467 games/h (phase 2's 16.8 h, 2026-11-22/23);
-  - CPU only: about 180 updates/h and 5,500 games/h (a 7-minute probe on scratch copies, 2026-12-06).
+- **The Mac:**
+  - MPS: 446 updates/h (phase 2's 16.8 h; 16 envs x 250 steps);
+  - CPU only: about 180-218 updates/h;
+  - with fix 2 (TODO 26; bit-identical output), about +15% on MPS.
+- **CPU-only Linux** (the container test, 18 cores): 135-180 updates/h at the best thread count.
+- **On CPU, the update is 76-80% of the time,** and two thirds of that is convolution backward
+  (9.9 s per update), which the Mac's GPU does about 10x faster. A Graviton would likely have
+  missed the 250 updates/h floor.
+- **g6.8xlarge prices** (third-party trackers, 2026-12-07):
+  - on demand: $2.0144/h in both us-east regions;
+  - spot, us-east-1: $0.91-1.72 over a recent day, averaging $1.25;
+  - spot, us-east-2: one snapshot at $0.65.
 
-  The instance has no GPU, so it could be slower per update than the Mac. Its 64 cores can
-  run more games at once, which helps only if the update itself is not the bottleneck.
-  Measuring that is the benchmark's job (part 3).
-- **Spot prices** for c8g.16xlarge in us-east-1, from third-party trackers (Holori, Devzero,
-  Vantage), read 2026-12-06:
-  - spot: about $0.65 to $0.92 an hour over a recent day, with spikes to about $1.12;
-  - on demand: $2.552 an hour;
-  - interruption frequency: listed at 5-10%.
-
-  `CLOUD_BENCH.md` records the live price at launch.
-- **The state to move:** 5.2 GB, almost all of it the 696-file opponent pool
-  (`historical_checkpoints/`). The checkpoint is 23 MB.
+  `aws_setup.sh pick-region` reads the live 24-hour history in both regions and keeps the cheaper.
+- **The state to move:** 5.2 GB, almost all of it the 696-file opponent pool. The checkpoint is 23 MB.
 
 ## 1. Setup (`tools/cloud/bootstrap.sh`, run by the launch's user data)
 
 | Step | What |
 |---|---|
-| Packages | build tools, CMake, Ninja, the AWS CLI; the clock set to America/New_York (the watchdog's 6-hour grid is local time) |
-| Code | clone the fork at `2770cff`, the run's own code. Only docs have changed since the run started on `3ec649e`. |
-| Repo path | the Mac's path, taken from the state manifest, so every absolute path in the run's state stays valid. No personal path goes into the public fork. |
-| Build | Python 3.11 (uv), `pip install .` (engine and bindings), `python_ai/requirements.txt` (torch 2.13 arm64 CPU wheel), `verify_pyd.py` |
-| Tests | C++: exit 0 and exactly one case failing as expected. Python: only the 3 known arm64 compaction cases and the flaky `test_placement_hires` may fail. Any other failure stops the boot and sends an email. |
-| State | restored from S3; the checkpoint's sha256 is checked against the manifest (falls back to `.prev`) and the checkpoint is loaded once before anything starts |
+| Image | AWS's Deep Learning Base GPU AMI (Ubuntu 24.04, x86_64, NVIDIA driver installed), the newest at `init`; 150 GB gp3 root |
+| Packages | build tools, CMake, Ninja, the AWS CLI for the machine's architecture; the clock set to America/New_York (the watchdog's grid is local time) |
+| Code | the fork at `cloud/gpu-fix2` (626e502): `update/live-sync` plus fix 2 and its equivalence tool. As the user asked, the benchmark runs fix 2. The Mac's live run is unchanged. |
+| Repo path | the Mac's path, taken from the state manifest, so every absolute path in the run's state stays valid |
+| Build | Python 3.11 (uv), `pip install .` (engine and bindings), `requirements.txt` (PyPI's x86_64 torch 2.13 is a CUDA build), pytest 9.2, `verify_pyd.py`; worker processes start with `spawn`, as on the Mac (Linux's `fork` deadlocked them; the 2026-12-06 container test) |
+| GPU gate | `nvidia-smi` must see the L4, and torch must reach it. If the wheel's CUDA is newer than the image's driver, the same torch from the cu128, then cu126 index is tried; otherwise the boot stops with an email |
+| Tests | C++: exit 0, exactly one case failing as expected. Python: only the allowed failures (the arm64 compaction cases, the flaky `test_placement_hires`, the macOS-only `caffeinate` cases) |
+| State | restored from S3, sha256 checked against the manifest (falls back to `.prev`), loaded once before anything starts |
 
-On the Mac, `tools/cloud/pack_state.sh` uploads that state. It refuses unless the run is paused:
-no trainer, no watchdog, and a pause record holding the training clock. It writes `MANIFEST.json` last.
+On the Mac, `pack_state.sh` uploads the state. It refuses unless the run is paused (no trainer, no
+watchdog, a pause record) and writes `MANIFEST.json` last.
 
 ## 2. Surviving spot interruptions
 
-- **One instance, any of three Graviton types.** An Auto Scaling group (min 0, max 1) uses spot
-  only, `price-capacity-optimized`, across every availability zone: c8g.16xlarge, c7g.16xlarge,
-  m8g.16xlarge. Capacity rebalancing is off, so two instances never run at once.
-- **S3 holds the run.** The instance disk is disposable. Every 10 minutes the checkpoint (from a
-  staged copy), the pool (synced, never deleted from), the watchdog's state and the progress files
-  go up, then the manifest last. Versioning keeps 3 days of older copies.
-- **On the two-minute notice,** `spot_guard.sh` runs `pause.sh`, the same sequence as the Mac pause
-  on 2026-11-23:
+- **The group:** an Auto Scaling group (min 0, max 1) of g6.8xlarge, spot only,
+  `price-capacity-optimized` across every zone of the region, with a **spot price ceiling of
+  $1.20/h**. Above the ceiling AWS does not launch the instance, or interrupts it. Capacity
+  rebalancing is off, so two instances never run at once.
+- **S3 holds the run.** Every 10 minutes the checkpoint (from a staged copy), the pool (synced, never
+  deleted from), the watchdog's state, the progress files and the runtime clock go up, with the
+  manifest last. Versioning keeps 3 days of older copies.
+- **On the two-minute notice,** `spot_guard.sh` runs `pause.sh`:
   1. stop the watchdog;
   2. stop the trainer (SIGINT saves the checkpoint);
-  3. record the pause, which adds this machine's training time to the 24-hour clock;
+  3. record the pause (it banks the update count and the training time);
   4. a final sync, then an email.
 
-  A shutdown hook runs the same steps on any other shutdown (console, scale to 0).
-- **The replacement resumes on its own.** The group launches a new instance, which repeats
-  setup, restores from S3 and starts the trainer. Once the trainer logs `Resumed pipeline #2`
-  (with no `Architecture changed` line), it starts `phase2_watchdog.py --resume`.
-- **A machine lost with no notice** (rare) is counted up to its last sync, which is also where its
-  checkpoint and pool stop. Up to 10 minutes of training is lost.
+  A shutdown hook runs the same steps on any other shutdown.
+- **The replacement resumes on its own:** it repeats setup, restores from S3, starts the trainer,
+  and after `Resumed pipeline #2` starts `phase2_watchdog.py --resume`.
+- **A machine lost without notice** is counted to its last sync; up to 10 minutes of training is
+  lost.
 - **Guards:**
   - a halted watchdog (a fault) is never resumed automatically;
-  - a failed boot scales the group to 0 rather than relaunching forever;
+  - a failed boot scales the group to 0;
   - an instance refuses the state while another instance that holds it is still running.
-- **The watchdog** (`runs/tools_scratch/phase2_watchdog.py`, edited 2026-12-06) gained
-  `--record-pause`. Its training clock now adds up across any number of pauses and machines.
-  `--resume` now compares start times, not pids, because a new machine can reuse a pid.
-  Checked in scratch: two pauses add up to the second, a reused pid is accepted, and a trainer
-  started before the pause is refused.
 
-## 3. The 1-hour benchmark (`aws_setup.sh bench --i-accept-costs`)
+All of this passed the container test on arm64 (2026-12-06) and is re-run on x86_64 (below).
 
-One spot c8g.16xlarge. It sets itself up (about 30 minutes, including both test suites), runs
-the hour, emails `CLOUD_BENCH.md`, and terminates. A hard stop at 2.5 h caps the bill.
-Every arm trains a scratch copy; the run's own state is never advanced.
+## 3. Cost guards (the user, 2026-12-07)
 
-**First, a thread sweep (3 x 6 min):** the Mac's 16 x 250 at `OMP_NUM_THREADS` 2, 4 and 8.
-Torch otherwise uses one thread per core, and in the container test (18 cores) that default was
-3.7x slower than 4 threads: 42 against 154 updates/h, with 108 at 8. The learner's small matrices
-lose more to thread overhead than they gain. The thread count changes how the work is split, not
-what is computed.
+- **Budget alerts** at 20%, 50% and 80% of $300 ($60, $150, $240): AWS Budgets, not counting credits.
+- **Runtime cap: 10 days (240 h) of total training-instance runtime,** across every interruption and
+  replacement.
+  - **The clock:** `RUNTIME.json` in S3 holds the base read at boot plus this machine's uptime, which
+    is also what billing counts. Every sync writes it.
+  - **On the instance:** `spot_guard.sh` checks it every minute. At 240 h it pauses the run cleanly,
+    sets the group to 0 and shuts down.
+  - **A boot past the cap** stops before training.
+  - **AWS-side backstop:** `aws_setup.sh train` schedules the group to 0 (max 0) at the moment the
+    remaining runtime would run out with no break. It works even if the instance's software fails.
+    After long capacity gaps it can stop earlier than 240 h of runtime; `train` again extends it,
+    recomputed from `RUNTIME.json`.
+- **The spot ceiling of $1.20/h** keeps 240 h plus about $10 of disk, IP, S3 and alarms under $300.
+- The benchmark instance is not counted in the cap: it ends itself, with a hard stop at 3 h.
 
-**Then the other setups at the sweep's best thread count (3 x 9 min):**
+## 4. The GPU benchmark (`aws_setup.sh bench --i-accept-costs`)
 
-| Arm | Envs x steps | Rows per update | Why |
-|---|---|---|---|
-| A | 16 x 250 | 4,000 | the Mac's exact config: updates directly comparable (measured in the sweep) |
-| B | 40 x 100 | 4,000 | same update; more games at once, shorter rollouts |
-| C | 80 x 50 | 4,000 | same update; the most games at once (50 = the BPTT chunk, the minimum) |
-| D | 64 x 250 | 16,000 | "scaled to 64 cores" literally: 4x the data per update, which changes the training |
+One spot g6.8xlarge, in the region's cheapest zone right now, under the price ceiling. It sets
+itself up (about 35 minutes, including both test suites and the GPU gate), runs about 55 minutes,
+emails `CLOUD_BENCH.md` with a **GO / NO-GO verdict**, and terminates.
 
-- **What each arm reports:** the first 2 minutes are not counted. Each arm reports updates/h,
-  games/h, CPU busy, dollars per 1,000 updates and per 100,000 games at the spot price read at
-  the start, and the Mac's numbers beside them.
-- **Profile, about 3 minutes (the user's addition, 2026-12-06):** `runs/tools_scratch/profile_update.py` on
-  a scratch copy at the sweep's best thread count. The emailed report then shows where an iteration's time
-  goes on Graviton (rollout against update, and the top torch operators), so a miss against the 250/h
-  floor comes with its cause. On the Mac's CPU, convolution backward was two thirds of the update (TODO 26).
-- **Seed check, about 12 minutes:** seeded deals differ between the Mac's and Linux's C++ libraries,
-  so cloud benchmark rows are fresh games, not replays of the Mac's. Four known Mac scores are
-  re-measured:
-  - the start copy at rung 10 (144/200) and at rung 3 (181/200);
-  - Monday 11:41's copy at rung 10 (116/200);
-  - the start copy against itself (0.535).
+| Part | What | Time |
+|---|---|---|
+| 1. Checks | `cuda_checks.py` on a short recorded rollout. It is aimed at the three ways the Mac's GPU went wrong (TODO L11): the same batch and weights through one PPO update at learning rate 0 on CPU and CUDA (losses must agree; CUDA's log-probs must reproduce the CPU-sampled ones, max \|ratio - 1\| < 1e-3, against the Mac's 4.8e-5 once fixed and 56 when broken; no skipped minibatch), run with PyTorch's default TF32 convolutions and with TF32 off; forward parity on the batch's observations; rollout draws inside the mask | about 5 min |
+| 2. Throughput and faults | the Mac's 16 x 250 on CUDA with fix 2 for 30 min: updates/h and games/h after a 2-minute warm-up, GPU and CPU busy. Faults: non-finite skips, non-finite sampled log-probs, NaN or inf in an update line, Tracebacks, the trainer dying | 30 min |
+| 3. Seed check | four known Mac scores re-measured (seeded deals differ across C++ libraries) | about 12 min |
+| 4. Profile | `profile_update.py` on CUDA: the rollout/update split, top operators by CPU and GPU time | about 3 min |
 
-## Costs (estimates; the benchmark replaces them with measurements)
+**Go/no-go (the user):** GO only with **at least 250 updates/h and zero faults**, where faults are the
+run's counters and the checks' findings. A NO-GO comes back with its numbers before anything else
+is launched.
+
+## Costs (estimates; the benchmark replaces the speed)
 
 | Item | Estimate |
 |---|---|
-| Benchmark session (about 1.5 h of spot) | about $1.10; at most about $2.80 with the 2.5 h hard stop |
-| Training, spot at $0.65-0.92/h, plus $0.02/h for disk and public IP | $16-23 per day |
-| Up to the 24-hour decision: the 3,200 updates still owed | about $10 at 250 updates/h, $13 at 180/h |
-| Fixed: S3 (about 6 GB + 3 days of versions), CloudWatch (4 metrics, 1 alarm), email | about $3 a month |
+| Benchmark session (about 1.5 h of spot) | about $1.00-1.80; at most $3.60 (3 h hard stop at the $1.20 ceiling) |
+| Training, 240 h, plus about $0.025/h for disk and IP and about $3 a month of S3 and alarms | $165 at $0.65/h, $250 at $1.00/h, $297 at the $1.20 ceiling |
 | Bringing the run back to the Mac (5-10 GB out) | about $0.50-0.90, once |
-| **$300 of credits** | **about 13-18 days of continuous training** (5 days if it fell back to on demand, which the scripts never do) |
 
-**Cost per 1,000 updates** = spot price x 1,000 / updates per hour, for example at $0.77/h:
+| If the L4 manages | Updates in 10 days | $ per 1,000 updates at $0.65/h | at $1.20/h |
+|---|---|---|---|
+| 250/h (the floor) | 60,000 | $2.60 | $4.80 |
+| 500/h | 120,000 | $1.30 | $2.40 |
+| 800/h | 192,000 | $0.81 | $1.50 |
 
-| If the instance manages | $ per 1,000 updates | Updates for $300 |
-|---|---|---|
-| 446/h (the Mac on MPS) | $1.73 | about 174,000 |
-| 250/h (the user's floor for a long run) | $3.08 | about 97,000 |
-| 180/h (the Mac on CPU only) | $4.28 | about 70,000 |
-| 100/h | $7.70 | about 39,000 |
+For scale: phase 2 had done about 7,900 updates by 2026-12-06 23:37.
 
-For scale: phase 2 has done 7,514 updates so far.
-
-## 4. Checking from a phone, with the Mac closed
+## 5. Checking from a phone, with the Mac closed
 
 Nothing depends on the Mac once the run is in the cloud.
 
@@ -152,6 +148,22 @@ Nothing depends on the Mac once the run is in the cloud.
   - AWS console, then Systems Manager, then Session Manager, gives a shell on the instance:
     `tail /Users/.../runs/HOURLY_STATUS.md`, or `sudo /opt/clash/pause.sh "from my phone"`;
   - to stop billing, set the Auto Scaling group `clash-train-asg` to 0.
+
+## Decisions (the user, 2026-12-07): a GPU instance for multi-day runs
+
+1. **The instance:** g6.8xlarge (1 L4, 32 vCPUs, x86) on spot, in the cheapest us-east region and
+   zone. The Graviton benchmark is skipped.
+2. **The setup:** x86 + CUDA (the Deep Learning GPU image, CUDA torch, `CLASH_DEVICE=cuda`). Tested
+   locally first in an x86 container; CUDA itself only on the instance.
+3. **The paid benchmark:** on the g6.8xlarge, with the profiler. It measures updates/h at the
+   Mac's 16 x 250 with fix 2 included, and runs a short check for non-finite values on CUDA (the
+   Mac's GPU turned up three bugs, so some are expected).
+4. **Go/no-go for a long run:** at least 250 updates/h and zero faults. Alerts stay at 20/50/80% of
+   $300. A hard stop after 10 days of total runtime keeps it inside the credits.
+5. Tonight's Mac run is not touched. Nothing launches without the user's OK and the GPU quota.
+
+The decisions of 2026-12-06 below still hold where the GPU plan does not replace them. The update
+shape and the 250/h floor now apply to the GPU benchmark.
 
 ## Decisions (the user, 2026-12-06)
 
@@ -227,13 +239,15 @@ These policies have not been run against AWS from here: there is no account acce
 ## Order of operations
 
 1. On the Mac (you): create the instance role and attach the user policy (section "The instance
-   role"), `brew install awscli`, then sign in as the IAM user. Confirm that the credits cover EC2 spot in
-   us-east-1 and note when they expire. Get the spot vCPU quota raised to at least 64.
-2. `tools/cloud/aws_setup.sh init`: free resources only.
+   role"). The user policy gained two Auto Scaling actions on 2026-12-07 for the scheduled stop, so
+   re-paste it if it was attached earlier. Then `brew install awscli`, sign in as the IAM user, and
+   confirm that the credits cover EC2 spot. Quota: "All G and VT Spot Instance Requests" at least 32
+   vCPUs.
+2. `tools/cloud/aws_setup.sh pick-region` (read-only), then `aws_setup.sh init` (free resources only).
 3. `tools/cloud/aws_setup.sh upload`: 5.2 GB. The Mac must stay awake: about 7 min at 100 Mbit/s,
    35 min at 20.
-4. **OK needed:** `aws_setup.sh bench --i-accept-costs`, then read the emailed results.
-5. **OK needed,** with decisions 1-2: `aws_setup.sh train --i-accept-costs`. From then on the cloud
+4. **OK needed:** `aws_setup.sh bench --i-accept-costs`, then read the emailed GO / NO-GO.
+5. **OK needed, after a GO:** `aws_setup.sh train --i-accept-costs` (it schedules the runtime cap). From then on the cloud
    holds the run: do not resume it on the Mac. Bring it home with `aws_setup.sh pause`, then
    `aws_setup.sh fetch`.
 
@@ -277,3 +291,40 @@ systemd, in Docker on the Mac. A stand-in AWS CLI maps S3 onto a local folder th
 - The time zone works in the container.
 - The container's clock ran 5 h ahead once (an OrbStack glitch); EC2 instances are synced to
   Amazon's time service.
+
+## The x86 container test (2026-12-07, free)
+
+The same `bootstrap.sh` on Ubuntu 24.04 **x86_64** (OrbStack, under Rosetta), capped at 6 CPUs so the
+live Mac run kept most of the machine. The fake S3 was built from frozen copies (the Nov 23 11:41
+checkpoint, the Nov 23 pause record), because `pack_state.sh` rightly refuses while the trainer runs.
+The container has no GPU: its instance file says `EXPECT_GPU=0` and trains on the CPU with 4 envs.
+
+**Passed:**
+- the x86 build: the engine, PyPI's x86 CUDA torch wheel, `verify_pyd.py`;
+- the C++ suite: 1,005 cases, exactly 1 failing as expected;
+- restore, strict resume (no `Architecture changed` line), watchdog `--resume`, a sync writing
+  `RUNTIME.json` and the manifest.
+
+**Two x86-only Python failures, investigated and allowed in `cloud.conf` with their reasons:**
+- `test_migrated_net_is_inert_on_the_old_ids`: the migration tool demands a bit-exact 0. x86's BLAS
+  rounds a zero-padded matmul 1 ulp differently (5.96e-8); it is exactly 0 on the Mac, and the cloud
+  never migrates.
+- `test_the_action_space_is_NOT_empty_below_the_bankruptcy_floor`: flaky by design, 1 in 70 (an
+  unseeded opening hand of the 2.6 deck can hold only its four >2-elixir cards). It passed 3 of 3 alone.
+
+**The runtime cap, forced to fire:** the guard paused the run cleanly (the pause recorded as "the
+240-hour runtime cap"), set the group to 0, sent the email and scheduled the shutdown.
+`RUNTIME.json` then read over the limit, so the next boot refuses. In a container `/proc/uptime` is
+the VM's, so the clock's absolute value there is meaningless; on EC2 it is the instance's.
+
+**`cuda_checks.py` in its CPU-against-CPU control mode** (the same machinery; it must agree exactly):
+- one update at lr 0: loss difference 0.0, no skipped minibatch;
+- forward outputs identical, masks included;
+- 0 masked draws in 32,000;
+- ratio deviation 6.2e-5. That is the batched update against the step-by-step rollout; the Mac
+  measured 1.5-3.1e-5 on CPU and 4.8e-5 on MPS, against a 1e-3 threshold and 56 when broken.
+- It found one bug in itself: a crash when `nvidia-smi` is absent. Fixed.
+
+**Not covered:** CUDA itself (the L4, the driver, CUDA torch's kernels), the fallback torch install,
+real spot interruptions, AWS APIs. Those are what the paid benchmark checks first.
+
