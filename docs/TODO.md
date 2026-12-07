@@ -366,6 +366,31 @@ size, so the first two items gate any training.
       pressed). It stays that way in training.
     - Live, the perception side must feed `on_ability` from the visible effect instead, for example
       the ability firing on the board. Until it does, live play counts no opponent Hero spend.
+26. **Training-iteration speed: measured, fixes proposed, none applied (the user, 2026-12-06).**
+    - Measured with `runs/tools_scratch/profile_update.py` on scratch copies (phase 2, 16 x 250).
+      On MPS (the Mac's setup), one iteration takes 7.7 s (470 updates/h; the live run logged 446),
+      and the main process keeps only 0.4-0.6 of 18 cores busy:
+      - rollout, 4.6 s:
+        - worker stepping 1.1-1.3 s, during which the main process waits;
+        - per-step Python and GPU transfers about 1.8 s (`_draw_coverage` 0.7 s, truncation
+          bootstrap 0.3 s, `on_step` 0.3 s, distribution objects 0.4 s, about 16 transfers to the
+          GPU and 13 syncs back per step);
+        - 250 batch-16 network calls about 1.1 s;
+      - update, 3.1 s: backward 1.2 s, clip and step 0.5 s, losses and indexing 0.4 s, forward
+        about 0.8 s (the placement head runs twice per minibatch: chosen card and coverage card).
+    - On CPU alone, 185 updates/h at 6 threads and 218 at 4. The update is 76-80% of the iteration,
+      and 67% of the update is `convolution_backward` (9.9 s per update). This Mac build has no
+      oneDNN, and the two dilated convs fall back to `slow_conv_dilated2d`. On the GPU, the same
+      backward takes 1.2 s.
+    - Measured and not worth a restart: distribution validation off plus fused Adam gave 470 to
+      479/h, within noise.
+    - Proposed, each needing the user's OK, a test and a restart:
+      1. overlap worker stepping with the main process: two groups of 8 envs, alternating;
+      2. cut the rollout's per-step overhead: vectorize the coverage draw, build buffer rows on the
+         CPU and move them once per rollout;
+      3. batch the two placement passes into one call;
+      4. for CPU-only machines: per-phase thread counts, or channels-last for oneDNN (measure on
+         Linux), or a GPU.
 
 ---
 
