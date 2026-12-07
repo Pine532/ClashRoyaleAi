@@ -38,7 +38,7 @@ from python_ai.rewards.weights import DRAW_PENALTY
 from python_ai.rl import gae as gae_mod
 from python_ai.rl import abilities as ability_mod
 from python_ai.rl import hand_slots
-from python_ai.rl.sampling import sample_categorical
+from python_ai.rl.sampling import sample_categorical, sample_categorical_with_host
 from python_ai.rl.engine_stats import reseat_prev_stats
 from python_ai.rl.buffer import (
     ABILITY_FIELDS, ADVISOR_FIELDS, CORE_FIELDS, HAND_FIELDS, TRUNCATION_FIELDS,
@@ -78,6 +78,23 @@ class StepContext:
     stats: dict
     prev_stats: Optional[dict]
     prev_dones: np.ndarray
+    #: CPU copies of obs_tensor, card_idx and placement_cell (the same values), so a hook that reads them
+    #: on the host does not copy them back from the GPU. None from a loop that does not provide them.
+    obs_cpu: Optional[torch.Tensor] = None
+    card_idx_cpu: Optional[torch.Tensor] = None
+    placement_cell_cpu: Optional[torch.Tensor] = None
+
+
+def categorical_log_prob(logits, value):
+    """`Categorical(logits=logits).log_prob(value)`, the same operations in the same order, without the
+    distribution object and its argument validation (which syncs the GPU on MPS). The rollout's actions come
+    from the sampler, so they are always in range.
+    """
+    log_pmf = logits - logits.logsumexp(dim=-1, keepdim=True)
+    value = value.long().unsqueeze(-1)
+    value, log_pmf = torch.broadcast_tensors(value, log_pmf)
+    value = value[..., :1]
+    return log_pmf.gather(-1, value).squeeze(-1)
 
 
 def _trainee_deck():
@@ -313,15 +330,25 @@ class BaseTrainer:
 
     def collect_rollout(self):
         cfg, net = self.cfg, self.net
+        on_cpu = self.device.type == "cpu"
+        # V(final obs) for steps with no truncation: one device zero for the rollout, not one per step.
+        self._boot_zero = torch.zeros(cfg.num_envs, dtype=torch.float32, device=self.device)
         for step in range(cfg.update_timestep):
-            obs_tensor = torch.tensor(self._obs, dtype=torch.float32).to(self.device)
+            # Host-side work reads the CPU copies: only what the network needs crosses to its device
+            # (TODO 26, fix 2; identical values, python_ai/tools/rollout_equivalence.py).
+            obs_cpu = torch.tensor(self._obs, dtype=torch.float32)
+            obs_tensor = obs_cpu if on_cpu else obs_cpu.to(self.device)
 
             # Derived from obs_tensor and the engine-reported hand readiness,
             # both of which the buffer stores, so the update recomputes it
             # bit-identically.
-            hand_ready = self._hand_ready.to(self.device)
+            hand_ready_cpu = self._hand_ready
+            hand_ready = hand_ready_cpu.to(self.device)
             card_mask = net.affordability_mask(obs_tensor, hand_ready)
-            cov = self._draw_coverage(obs_tensor, card_mask)
+            card_mask_cpu = card_mask if on_cpu else net.affordability_mask(obs_cpu, hand_ready_cpu)
+            # The coverage draw on the CPU: its draws were already made there (rl/sampling.py), and its
+            # advisor targets read the observation as numpy.
+            cov = self._draw_coverage(obs_cpu, card_mask_cpu)
 
             # Captured before step_lstm_and_card advances (hx, cx): a BPTT
             # chunk starting here resumes from it.
@@ -336,22 +363,21 @@ class BaseTrainer:
                     net.extract_features_hires(obs_tensor)
                 card_logits, ab1_logits, ab2_logits, state_value, (self._hx, self._cx) = \
                     net.step_lstm_and_card(features, (hx_in, cx_in), card_mask)
-                card_dist = Categorical(logits=card_logits)
                 # Drawn on the CPU: MPS can draw a zero-probability arm
-                # (rl/sampling.py).
-                card_idx = sample_categorical(card_logits)
+                # (rl/sampling.py). The CPU copy goes to the envs.
+                card_idx, card_idx_cpu = sample_categorical_with_host(card_logits)
                 placement_logits = net.placement_given_card(
                     self._hx, card_embeds, card_idx, obs_tensor, spatial_map,
                     hires_map=hires_map)
-                placement_dist = Categorical(logits=placement_logits)
-                placement_cell = sample_categorical(placement_logits)
-                card_logprob = card_dist.log_prob(card_idx)
+                placement_cell, placement_cell_cpu = sample_categorical_with_host(placement_logits)
+                card_logprob = categorical_log_prob(card_logits, card_idx)
                 placement_logprob = ratio_placement_logprob(
-                    placement_dist.log_prob(placement_cell), card_idx, net.hand_size)
+                    categorical_log_prob(placement_logits, placement_cell), card_idx, net.hand_size)
                 total_logprob = card_logprob + placement_logprob
                 # Champion abilities are part of the joint action, sampled
                 # under the readiness reported with this observation.
-                ability_ready = self._ability_ready.to(self.device)
+                ability_ready_cpu = self._ability_ready
+                ability_ready = ability_ready_cpu.to(self.device)
                 ability_logits = [l for l in (ab1_logits, ab2_logits) if l is not None]
                 ability_actions, ability_logprob, _ = ability_mod.sample(
                     ability_logits, ability_ready)
@@ -368,11 +394,11 @@ class BaseTrainer:
                     bad, card_idx, placement_cell, card_logprob, placement_logprob,
                     ability_logprob if ability_logits else None)
 
-            target_x, target_y = net.cell_to_xy(placement_cell)
+            target_x, target_y = net.cell_to_xy(placement_cell_cpu)
             action = {
-                "card_index": card_idx.cpu().numpy(),
-                "target_x": target_x.cpu().numpy().reshape(cfg.num_envs, 1),
-                "target_y": target_y.cpu().numpy().reshape(cfg.num_envs, 1),
+                "card_index": card_idx_cpu.numpy(),
+                "target_x": target_x.numpy().reshape(cfg.num_envs, 1),
+                "target_y": target_y.numpy().reshape(cfg.num_envs, 1),
             }
             # Both keys always present, as AsyncVectorEnv's Dict space
             # requires.
@@ -417,10 +443,12 @@ class BaseTrainer:
             # episode does not execute this action: it resets and returns
             # reward 0. Not a real transition, so it is excluded from the loss
             # and treated as a trajectory break for GAE and the LSTM state.
-            valid = torch.tensor(1.0 - self._prev_dones,
-                                 dtype=torch.float32).to(self.device)
-            mask = torch.tensor(1.0 - dones,
-                                dtype=torch.float32).to(self.device) * valid
+            # Built on the CPU and stored there; the buffer moves them to the
+            # network's device once, when drained. The mask also goes now,
+            # for the (hx, cx) reset below.
+            valid = torch.tensor(1.0 - self._prev_dones, dtype=torch.float32)
+            mask_cpu = torch.tensor(1.0 - dones, dtype=torch.float32) * valid
+            mask = mask_cpu.to(self.device)
 
             row = {
                 "obs": obs_tensor,
@@ -428,22 +456,21 @@ class BaseTrainer:
                 "placement_actions": placement_cell,
                 # A decision if the card head had a real choice or a Champion
                 # ability was ready.
-                "decision": ((card_mask.sum(dim=1) > 1)
-                             | ability_ready.any(dim=1)).float() * valid,
+                "decision": ((card_mask_cpu.sum(dim=1) > 1)
+                             | ability_ready_cpu.any(dim=1)).float() * valid,
                 "hx_in": hx_in,
                 "cx_in": cx_in,
                 "logprobs": total_logprob,
                 "values": state_value.squeeze(-1),
-                "rewards": torch.tensor(shaped_rewards,
-                                        dtype=torch.float32).to(self.device),
-                "masks": mask,
+                "rewards": torch.tensor(shaped_rewards, dtype=torch.float32),
+                "masks": mask_cpu,
                 "valid": valid,
                 # Raw per-step stream (-1 = nothing played), turned into
                 # next-card labels inside the update.
                 "aux_opp_played": torch.tensor(
-                    opponent_played_card(infos, cfg.num_envs)).to(self.device),
+                    opponent_played_card(infos, cfg.num_envs)),
                 "coverage_slot": cov["slot"],
-                "hand_ready": hand_ready,
+                "hand_ready": hand_ready_cpu,
             }
             if self.uses_truncation_bootstrap:
                 row["boot_nonterminal"] = boot["nonterminal"] * valid
@@ -451,7 +478,7 @@ class BaseTrainer:
                 row["trunc_boot"] = boot["value"]
             if self._ability_slots:
                 row["ability_actions"] = ability_actions
-                row["ability_ready"] = ability_ready
+                row["ability_ready"] = ability_ready_cpu
             if advisor_target.enabled():
                 row["coverage_target"] = cov["target"]
                 row["coverage_has"] = cov["has"]
@@ -468,7 +495,8 @@ class BaseTrainer:
                 card_mask=card_mask, raw_rewards=raw_rewards,
                 terminateds=terminateds, truncateds=truncateds, dones=dones,
                 infos=infos, stats=stats, prev_stats=self._prev_stats,
-                prev_dones=self._prev_dones)
+                prev_dones=self._prev_dones, obs_cpu=obs_cpu,
+                card_idx_cpu=card_idx_cpu, placement_cell_cpu=placement_cell_cpu)
             self.on_step(ctx)
             for i, done in enumerate(dones):
                 if done:
@@ -521,7 +549,9 @@ class BaseTrainer:
         be terminal.
         """
         n = self.cfg.num_envs
-        zero = torch.zeros(n, dtype=torch.float32, device=self.device)
+        zero = getattr(self, "_boot_zero", None)
+        if zero is None or zero.shape[0] != n:
+            zero = torch.zeros(n, dtype=torch.float32, device=self.device)
         if not self.uses_truncation_bootstrap:
             return {"nonterminal": zero, "flag": zero, "value": zero}
         needs_boot = np.asarray(truncateds, dtype=bool)
@@ -538,11 +568,13 @@ class BaseTrainer:
             boot_value = torch.where(
                 torch.as_tensor(needs_boot, dtype=torch.bool, device=self.device),
                 v.squeeze(-1), zero)
+        # The flags are stored with the rollout and built on the CPU (moved at
+        # drain); V stays on the network's device.
         return {
             "nonterminal": torch.as_tensor(1.0 - is_terminal.astype(np.float32),
-                                           dtype=torch.float32, device=self.device),
+                                           dtype=torch.float32),
             "flag": torch.as_tensor(needs_boot.astype(np.float32),
-                                    dtype=torch.float32, device=self.device),
+                                    dtype=torch.float32),
             "value": boot_value,
         }
 
@@ -550,7 +582,7 @@ class BaseTrainer:
         cfg, net = self.cfg, self.net
         # `drain` releases the per-step lists (~218 MB of observations) before
         # the update.
-        batch = self.buffer.drain()
+        batch = self.buffer.drain(self.device)
 
         # Value depends only on hx, so no card or placement is needed.
         with torch.no_grad():

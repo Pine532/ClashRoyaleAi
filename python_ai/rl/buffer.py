@@ -89,15 +89,21 @@ class RolloutBuffer:
             raise RuntimeError("stack() on an empty rollout buffer")
         return {name: torch.stack(values) for name, values in self._data.items()}
 
-    def drain(self):
+    def drain(self, device=None):
         """`stack()`, then release the per-step lists.
 
         `torch.stack` copies, so the lists are dead weight during the update
         (~218 MB of observations at the production shape). Safe only because
         stack does not alias; `tests/test_rl_buffer_drain.py` pins that.
+
+        `device`: every field is moved there. The rollout builds its small
+        per-step fields on the CPU and they cross to the network's device here,
+        once per rollout, instead of once per field per step. Values unchanged.
         """
         batch = self.stack()
         self.clear()
+        if device is not None:
+            batch = {name: t.to(device) for name, t in batch.items()}
         return batch
 
     def clear(self):

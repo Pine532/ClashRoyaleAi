@@ -15,7 +15,7 @@ from python_ai.rl import abilities as ability_mod
 from python_ai.rl import base_trainer
 from python_ai.rl import coverage as coverage_mod
 from python_ai.rl import replay as replay_mod
-from python_ai.rl.sampling import sample_categorical, sample_multinomial
+from python_ai.rl.sampling import sample_categorical, sample_categorical_with_host, sample_multinomial
 from python_ai.tests.test_rl_base_trainer import (  # noqa: F401  (fixtures)
     _never_touch_the_live_checkpoint, _phase1, workdir)
 
@@ -50,10 +50,12 @@ def test_on_the_cpu_the_draw_is_exactly_categorical_sample():
 def test_the_rollout_draws_card_and_placement_through_the_cpu_sampler(workdir, monkeypatch):
     sizes = []
 
+    # The rollout draws through sample_categorical_with_host (the same CPU draw, plus its host copy for
+    # the envs: TODO 26, fix 2).
     def spy(logits):
         sizes.append(logits.shape[-1])
-        return sample_categorical(logits)
-    monkeypatch.setattr(base_trainer, "sample_categorical", spy)
+        return sample_categorical_with_host(logits)
+    monkeypatch.setattr(base_trainer, "sample_categorical_with_host", spy)
     trainer = _phase1()
     steps = trainer.cfg.update_timestep
     assert sizes.count(trainer.net.hand_size + 1) == steps, "card draws"
@@ -69,14 +71,14 @@ def test_a_zero_probability_draw_is_counted_and_printed_where_it_happens(
     planted = {}
 
     def masked_cell_once(logits):
-        drawn = sample_categorical(logits)
+        drawn, host = sample_categorical_with_host(logits)
         if not planted and logits.shape[-1] > 5:              # a placement draw
             masked = (logits[0] == NEG_INF).nonzero()
             if len(masked):
-                drawn = drawn.clone()
-                drawn[0] = planted["cell"] = int(masked[0, 0])
-        return drawn
-    monkeypatch.setattr(base_trainer, "sample_categorical", masked_cell_once)
+                drawn, host = drawn.clone(), host.clone()
+                drawn[0] = host[0] = planted["cell"] = int(masked[0, 0])
+        return drawn, host
+    monkeypatch.setattr(base_trainer, "sample_categorical_with_host", masked_cell_once)
     scalars = []
     real_add = SummaryWriter.add_scalar
     monkeypatch.setattr(SummaryWriter, "add_scalar",

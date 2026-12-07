@@ -331,16 +331,20 @@ class Phase2Trainer(BaseTrainer):
         really_played = (spent_delta > 1e-6) & (~ctx.prev_dones)
         if not really_played.any():
             return
-        hand_ids = self.net.hand_card_ids(ctx.obs_tensor).cpu().numpy()
-        elixir = self.net.elixir_from_obs(ctx.obs_tensor).cpu().numpy()
-        card_idx = ctx.card_idx.cpu().numpy()
+        # The loop's CPU copies when it provides them (same values): no GPU round trip per play.
+        obs = ctx.obs_cpu if ctx.obs_cpu is not None else ctx.obs_tensor
+        hand_ids = self.net.hand_card_ids(obs).cpu().numpy()
+        elixir = self.net.elixir_from_obs(obs).cpu().numpy()
+        card_idx = (ctx.card_idx_cpu if ctx.card_idx_cpu is not None else ctx.card_idx).cpu().numpy()
+        cells = (ctx.placement_cell_cpu if ctx.placement_cell_cpu is not None
+                 else ctx.placement_cell).cpu().numpy()
         for i in np.nonzero(really_played)[0]:
             slot = int(card_idx[i])
             card_id = (int(hand_ids[i, slot]) if slot < self.net.hand_size
                        else None)
             self.strategy.record_play(
                 i, card_id, float(elixir[i]),
-                int(ctx.placement_cell[i].item()), self.net.board_width)
+                int(cells[i]), self.net.board_width)
 
     # -- per-episode --------------------------------------------------------
     def on_episode_end(self, i, ctx):

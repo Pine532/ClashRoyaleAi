@@ -28,6 +28,19 @@ def sample_categorical(logits):
     return Categorical(logits=logits.detach().cpu()).sample().to(logits.device)
 
 
+def sample_categorical_with_host(logits):
+    """`sample_categorical`, also returning the draw's CPU copy: (on logits' device, on the CPU).
+
+    The same draw from the same generator as `sample_categorical`; the rollout sends the CPU copy to the
+    envs instead of copying the device tensor back, one GPU round trip fewer per action.
+    """
+    if logits.device.type == "cpu":
+        idx = Categorical(logits=logits).sample()
+        return idx, idx
+    host = Categorical(logits=logits.detach().cpu()).sample()
+    return host.to(logits.device), host
+
+
 def sample_multinomial(probs, num_samples=1):
     """`torch.multinomial(probs, num_samples)` (rows of non-negative weights),
     drawn on the CPU and returned on `probs`' device."""
