@@ -8750,3 +8750,39 @@ These answer the questions left open in 2026-11-22 (late) and in the tracker bra
 2. *A second inconclusive result* (0.50 to 0.55 after the one extension): not adopted.
    - `tools/run_tracker_ab.py` on `tracker/opponent-tracker` already judges it this way. Its reason text still says "proposed rule, unconfirmed by the user", to be updated the next time the branch is touched.
 3. *The live run during the A/B:* it pauses while the two arms train, then resumes, the same way as the 2026-11-23 pause.
+
+## 2026-12-06: phase 2 to an AWS spot instance; the 24-hour rule counted in updates (the user)
+
+Plan: `docs/design/plans/2026-12-06-aws-spot-training.md`. Scripts: `tools/cloud/`. Nothing billed has been launched.
+
+- *Measured first:* the Mac's GPU matters for this run. Same checkpoint and config (16 envs x 250 steps):
+  - MPS: 446 updates/h over phase 2's 16.8 h;
+  - CPU only: about 180 updates/h (a 7-minute probe on scratch copies).
+
+  A Graviton instance has no GPU, so it may train slower per update than the Mac. The benchmark decides.
+- *The user's decisions:*
+  - **Credits and alerts:** $300 of credits. Budget alerts at 20/50/80% ($60/$150/$240), estimates on $300.
+  - **Access:** an IAM user, never the root account. The instance reaches S3 through its IAM role, so no access key is on the machine or in the repository.
+    - An EC2-and-S3-only user cannot create or pass that role, or set up the email and budget alerts.
+    - `tools/cloud/iam_user_policy.json` is the extra policy for that user: scoped to `clash-train` resources, with no account ID.
+  - **Order:** the free container test first. Then the 1-hour benchmark (about $1.10), once the container test passes and the spot quota is approved.
+  - **After the benchmark:**
+    - keep 16 x 250 unless 40 x 100 or 80 x 50 is at least 25% faster in updates/hour, and record any switch here;
+    - no 64 x 250 before the 24-hour decision;
+    - if even the best setup is under 250 updates/hour, no long run: report back with a price estimate for a GPU instance with many CPU cores.
+  - **The 24-hour rule's clock:** the 7 h 10 min 06 s still owed counts as **3,200 updates** (25,806 s at the Mac's 7,514 updates per 60,594 s).
+    - The rule applies at the first benchmark at or after phase-2 update **10,714**.
+    - The watchdog state holds it (`decision_updates`). The watchdog counts each segment's own log and banks the count at every pause, so the clock adds up across pauses and machines.
+    - Checked in scratch: it fires at 10,714 and not at 10,713.
+- *Seeds are per-build:* the cloud's benchmark rows are fresh games, not the Mac's replayed. The benchmark re-measures four known Mac scores to show the two machines agree.
+- *The container test* (free; Ubuntu 24.04 arm64 with systemd in Docker on the Mac, with a stand-in S3) found three problems before any paid minute:
+  1. the C++ test build picked Ubuntu's Python 3.12, which has no headers;
+  2. three `mac_training.sh start` tests need macOS's `caffeinate`: allowed on Linux, with that reason;
+  3. the trainer deadlocked on Linux. `fork`ed workers hang in their first torch call (py-spy: `net.py:101`).
+     - The cloud venv now defaults to `spawn`, as macOS does, through a `.pth` line. No repository code changes.
+
+  After the fixes, everything passed: the boot, the tests, the strict resume at episode 226,659, a clean pause, the resume on a fresh container, and a machine killed without notice (counted to its last sync).
+- *Threads matter on Linux:* torch defaults to one thread per core.
+  - In the container (18 cores) the default ran at 42 updates/h, against 154 at `OMP_NUM_THREADS=4` and 108 at 8.
+  - The benchmark sweeps 2, 4 and 8 first, then runs the other setups at the best count.
+  - The thread count changes how the work is split, not what is computed.
