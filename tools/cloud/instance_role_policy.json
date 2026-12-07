@@ -1,0 +1,42 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TheRunsBucketOnly",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::clash-train-*"
+    },
+    {
+      "Sid": "ReadAndWriteTheRunsObjects_NoDelete",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::clash-train-*/*"
+    },
+    {
+      "Sid": "SendTheAlerts",
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:*:*:clash-train-*"
+    },
+    {
+      "Sid": "HeartbeatMetricsOnly",
+      "Effect": "Allow",
+      "Action": "cloudwatch:PutMetricData",
+      "Resource": "*",
+      "Condition": {"StringEquals": {"cloudwatch:namespace": "Clash"}}
+    },
+    {
+      "Sid": "ReadOnlyLookups_OneWriterCheckAndSpotPrice",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeInstances", "ec2:DescribeSpotPriceHistory"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AFailedBootScalesItsOwnGroupToZero",
+      "Effect": "Allow",
+      "Action": "autoscaling:SetDesiredCapacity",
+      "Resource": "arn:aws:autoscaling:*:*:autoScalingGroup:*:autoScalingGroupName/clash-train-asg"
+    }
+  ]
+}

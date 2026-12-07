@@ -2,8 +2,9 @@
 # On the Mac: the AWS side of the cloud run. Needs the AWS CLI v2, signed in.
 #
 #   aws_setup.sh init                      FREE: bucket, alert topic (+ your email, typed, never stored),
-#                                          IAM role, security group (no inbound), launch template,
-#                                          Auto Scaling group at 0, heartbeat alarm, budget alerts
+#                                          security group (no inbound), launch template, Auto Scaling
+#                                          group at 0, heartbeat alarm, budget alerts. The IAM role is
+#                                          yours to create once in the console; init only checks it.
 #   aws_setup.sh upload                    the paused run to S3 (pack_state.sh; storage: cents)
 #   aws_setup.sh bench --i-accept-costs    COSTS MONEY: one spot c8g.16xlarge for the 1-hour benchmark;
 #                                          it terminates itself when done (hard stop at 2.5 h)
@@ -56,19 +57,13 @@ init)
     read -r -p "Email address for alerts (used only for this subscription, not saved): " EMAIL
     aws sns subscribe --topic-arn "$TOPIC_ARN" --protocol email --notification-endpoint "$EMAIL" >/dev/null
     echo "Confirm the subscription from the email AWS just sent."
-    if ! aws iam get-role --role-name "$ROLE" >/dev/null 2>&1; then
-        aws iam create-role --role-name "$ROLE" --assume-role-policy-document \
-            '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
-        aws iam attach-role-policy --role-name "$ROLE" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-        aws iam create-instance-profile --instance-profile-name "$ROLE" >/dev/null
-        aws iam add-role-to-instance-profile --instance-profile-name "$ROLE" --role-name "$ROLE"
+    # The instance role is made once by you in the console (the plan, "The instance role"), so this IAM
+    # user needs no IAM write at all: only PassRole on that one role (tools/cloud/iam_user_policy.json).
+    if ! aws iam get-instance-profile --instance-profile-name "$ROLE" --query 'InstanceProfile.Roles[0].RoleName' \
+            --output text 2>/dev/null | grep -qx "$ROLE"; then
+        echo "The instance role $ROLE (with its instance profile) is missing. Create it once in the IAM console:"
+        echo "docs/design/plans/2026-12-06-aws-spot-training.md, section 'The instance role'."; exit 1
     fi
-    aws iam put-role-policy --role-name "$ROLE" --policy-name "$NAME-access" --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[
- {\"Effect\":\"Allow\",\"Action\":[\"s3:ListBucket\"],\"Resource\":\"arn:aws:s3:::$BUCKET\"},
- {\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::$BUCKET/*\"},
- {\"Effect\":\"Allow\",\"Action\":\"sns:Publish\",\"Resource\":\"$TOPIC_ARN\"},
- {\"Effect\":\"Allow\",\"Action\":[\"cloudwatch:PutMetricData\",\"ec2:DescribeInstances\",\"ec2:DescribeSpotPriceHistory\"],\"Resource\":\"*\"},
- {\"Effect\":\"Allow\",\"Action\":\"autoscaling:SetDesiredCapacity\",\"Resource\":\"arn:aws:autoscaling:$REGION:$ACCOUNT:autoScalingGroup:*:autoScalingGroupName/$ASG\"}]}"
     VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
     SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" Name=default-for-az,Values=true --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
     SG=$(aws ec2 describe-security-groups --filters Name=group-name,Values="$SGN" Name=vpc-id,Values="$VPC" --query 'SecurityGroups[0].GroupId' --output text)

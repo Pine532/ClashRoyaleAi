@@ -154,11 +154,60 @@ Nothing depends on the Mac once the run is in the cloud.
 1. **Credits:** $300, not $500. The budget alerts and every estimate here use $300.
 2. **Access:** an IAM user, never the root account. The instance reaches S3 through its instance
    role, so no access key is ever on the machine or in the repository.
-   - An IAM user with only EC2 and S3 access cannot create that role, pass it to an instance,
-     or set up the email and budget alerts.
-   - `tools/cloud/iam_user_policy.json` is the extra policy to attach to the user. Every grant in
-     it is limited to `clash-train` resources, it contains no account ID, and each statement is
-     named for what it enables.
+   - An IAM user with only EC2 and S3 access cannot pass a role to an instance, or set up the email
+     and budget alerts.
+   - You create the role once in the console (next section). `tools/cloud/iam_user_policy.json` is
+     the extra policy for the IAM user. It contains no account ID, and its statements are named for
+     what they enable.
+
+## The instance role (made once by you, in the console)
+
+**Why not by script:** a first draft let the IAM user write the role's inline policy
+(`iam:PutRolePolicy`), and that cannot be limited. IAM has no condition on a policy's content,
+so the user could have written `"Action": "*"` into a `clash-train-*` role and launched an
+instance with it. Creating roles (`iam:CreateRole`) was a second hole: a new role's trust policy
+could name the user, who could then assume it directly. So the user now gets no IAM write at
+all, only `iam:PassRole` on this one role, for EC2.
+
+**Steps, with the identity you use to manage IAM:**
+
+1. IAM → Roles → **Create role** → Trusted entity: *AWS service*, use case *EC2* → Next.
+2. Permissions: tick **AmazonSSMManagedInstanceCore** (the shell from your phone) → Next.
+3. Role name **`clash-train-role`**, exactly → Create role. The console also creates the instance
+   profile of the same name.
+4. Open the role → Add permissions → **Create inline policy** → JSON: paste
+   `tools/cloud/instance_role_policy.json` → name it `clash-train-access` → Create.
+5. IAM → Users → your IAM user → Add permissions → **Create inline policy** → JSON: paste
+   `tools/cloud/iam_user_policy.json` → name it `clash-train-operator` → Create.
+
+**What the role can do:**
+
+- read and write objects in `clash-train-*` buckets (no delete);
+- publish to the `clash-train-*` alert topic;
+- write metrics in the `Clash` namespace only;
+- two read-only EC2 lookups;
+- set the `clash-train-asg` group's size (a failed boot sets it to 0);
+- plus the managed Session Manager policy.
+
+**What the user policy adds to EC2 + S3:**
+
+- `iam:PassRole` on `clash-train-role` only, and only to EC2. Launching with any other role is refused.
+- read-only checks of that role;
+- the alert topic, the budget (no budget actions), and the heartbeat alarm, whose only allowed
+  action is the alert topic;
+- the `clash-train-asg` group;
+- Session Manager and Run Command on instances tagged `Name=clash-train`.
+- An explicit **Deny** on retagging an existing instance to `Name=clash-train`, so Session Manager
+  and Run Command reach only instances that got the tag at launch. Those carry `clash-train-role`
+  or no role.
+
+**Check before relying on it:** in IAM → Policy simulator, select your IAM user:
+
+- `iam:PutRolePolicy`, `iam:CreateRole` and `iam:AttachRolePolicy` should be **denied**;
+- `iam:PassRole` on any other role should be **denied**;
+- `iam:PassRole` on `clash-train-role` should be **allowed**.
+
+These policies have not been run against AWS from here: there is no account access.
 3. **The benchmark** (about $1.10) is approved once the container test passes and the spot vCPU
    quota (64 vCPUs for one c8g.16xlarge) is approved.
 4. **After the benchmark:**
@@ -173,8 +222,8 @@ Nothing depends on the Mac once the run is in the cloud.
 
 ## Order of operations
 
-1. On the Mac (you): `brew install awscli`, then sign in as the IAM user, with
-   `tools/cloud/iam_user_policy.json` attached to it. Confirm that the credits cover EC2 spot in
+1. On the Mac (you): create the instance role and attach the user policy (section "The instance
+   role"), `brew install awscli`, then sign in as the IAM user. Confirm that the credits cover EC2 spot in
    us-east-1 and note when they expire. Get the spot vCPU quota raised to at least 64.
 2. `tools/cloud/aws_setup.sh init`: free resources only.
 3. `tools/cloud/aws_setup.sh upload`: 5.2 GB. The Mac must stay awake: about 7 min at 100 Mbit/s,
