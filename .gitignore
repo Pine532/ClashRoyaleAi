@@ -472,3 +472,19 @@ tools/lab/out/
 # Reflex Lab WASM build output (web/lab/engine/build.ps1)
 web/lab/engine/engine.js
 web/lab/engine/engine.wasm
+
+# AWS cloud runs (tools/cloud/, 2026-12-06): nothing account-specific is committed. The
+# bucket name, alert topic and region live in ~/.clash-cloud on the Mac and in the launch
+# template; the instance uses its IAM role, so no key file should ever exist here.
+.clash-cloud
+tools/cloud/*.local
+tools/cloud/*.local.conf
+.aws/
+*.pem
+*.ppk
+*credentials*.csv
+*accessKeys*.csv
+*_accessKeys.csv
+.env
+.env.*
+!.env.example
