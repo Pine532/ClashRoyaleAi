@@ -87,6 +87,10 @@ class Phase2Trainer(BaseTrainer):
     pipeline_name = "pipeline2"
     replay_prefix = "selfplay_replay"
     weight_path = WEIGHT_PATH
+    #: Phase 2's hooks (play and episode records, progress, the entropy re-boost) call no env, change
+    #: nothing the next action reads and draw nothing: its bookkeeping runs while the workers step
+    #: (rl/base_trainer.py; TODO 26, fix 1).
+    defer_step_bookkeeping = True
     log_dir = SELFPLAY_LOG_DIR
     #: A scenario window can end an episode without a king dying: bootstrap
     #: V(final_obs).

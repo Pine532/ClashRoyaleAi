@@ -72,12 +72,22 @@ class ReplayEnvs:
         self._steps = list(recording["steps"])
         self._calls = {k: list(v) for k, v in recording["calls"].items()}
         self._actions = actions_out
+        self._queued = None
+        self.used_async = False
 
     def step(self, action):
         self._actions.append(any_hash(action))
         if not self._steps:
             raise RuntimeError("the recording has no more steps: record with at least as many iterations")
         return copy.deepcopy(self._steps.pop(0))
+
+    def step_async(self, action):
+        self.used_async = True
+        self._queued = action
+
+    def step_wait(self, timeout=None):
+        action, self._queued = self._queued, None
+        return self.step(action)
 
     def call(self, name, *a, **k):
         queue = self._calls.get(name)
@@ -188,6 +198,7 @@ def main():
     fp = {"device": args.device, "actions": actions, "rows": rows, "drained": drained, "stats": stats_hashes,
           "episodes": trainer.episodes_completed, "net": any_hash(trainer.net.state_dict()),
           "optimizer": any_hash(trainer.optimizer.state_dict()), "hx_cx": any_hash([trainer._hx, trainer._cx])}
+    print(f"stepped with step_async/step_wait (bookkeeping overlapped): {trainer.envs.used_async}")
     json.dump(fp, open(args.out, "w"), indent=1)
     print(f"fingerprint {args.out}: {len(actions)} steps, net {fp['net'][:12]}, optimizer {fp['optimizer'][:12]}")
 

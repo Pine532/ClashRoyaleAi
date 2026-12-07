@@ -69,7 +69,8 @@ def test_the_gamma_used_for_shaping_is_the_same_one_GAE_uses():
     import inspect
 
     from python_ai.rl import base_trainer
-    src = inspect.getsource(base_trainer.BaseTrainer.collect_rollout)
+    # The shaping call lives in the rollout's per-step bookkeeping (TODO 26, fix 1).
+    src = inspect.getsource(base_trainer.BaseTrainer._rollout_book)
     assert "gamma=cfg.gamma" in src, (
         "compute_shaping must be passed the config's gamma, not a literal")
 

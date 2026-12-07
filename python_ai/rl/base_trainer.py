@@ -328,187 +328,251 @@ class BaseTrainer:
         if self.writer is not None:
             self.writer.close()
 
+    #: Run a step's bookkeeping (shaping, the buffer row, the hooks) while the
+    #: workers play the next step, instead of before sending it (TODO 26, fix
+    #: 1). Safe only for a trainer whose hooks neither call the envs (a step is
+    #: in flight) nor change anything the next action reads, and draw nothing
+    #: from the random generators: then every draw, row and update is
+    #: unchanged (python_ai/tools/rollout_equivalence.py). Phase 1's hooks call
+    #: the envs (curriculum stage), so it stays synchronous.
+    defer_step_bookkeeping = False
+
     def collect_rollout(self):
-        cfg, net = self.cfg, self.net
-        on_cpu = self.device.type == "cpu"
+        cfg = self.cfg
         # V(final obs) for steps with no truncation: one device zero for the rollout, not one per step.
         self._boot_zero = torch.zeros(cfg.num_envs, dtype=torch.float32, device=self.device)
-        for step in range(cfg.update_timestep):
-            # Host-side work reads the CPU copies: only what the network needs crosses to its device
-            # (TODO 26, fix 2; identical values, python_ai/tools/rollout_equivalence.py).
-            obs_cpu = torch.tensor(self._obs, dtype=torch.float32)
-            obs_tensor = obs_cpu if on_cpu else obs_cpu.to(self.device)
+        defer = self.defer_step_bookkeeping and hasattr(self.envs, "step_async")
+        pending = None
+        try:
+            for step in range(cfg.update_timestep):
+                acted = self._rollout_act(step)
+                if defer:
+                    # The workers play this step while the previous one is booked.
+                    self.envs.step_async(acted["action"])
+                    in_flight = True
+                    if pending is not None:
+                        self._rollout_book(pending)
+                        pending = None
+                    out = self.envs.step_wait()
+                    in_flight = False
+                    pending = self._rollout_after_step(acted, out)
+                else:
+                    out = self.envs.step(acted["action"])
+                    self._rollout_book(self._rollout_after_step(acted, out))
+            if pending is not None:
+                self._rollout_book(pending)
+        except BaseException:
+            # Leave the envs ready for the checkpoint's reads on the way out.
+            if defer and locals().get("in_flight"):
+                try:
+                    self.envs.step_wait(timeout=30)
+                except Exception:   # noqa: BLE001 -- the original error is the one to raise
+                    pass
+            raise
 
-            # Derived from obs_tensor and the engine-reported hand readiness,
-            # both of which the buffer stores, so the update recomputes it
-            # bit-identically.
-            hand_ready_cpu = self._hand_ready
-            hand_ready = hand_ready_cpu.to(self.device)
-            card_mask = net.affordability_mask(obs_tensor, hand_ready)
-            card_mask_cpu = card_mask if on_cpu else net.affordability_mask(obs_cpu, hand_ready_cpu)
-            # The coverage draw on the CPU: its draws were already made there (rl/sampling.py), and its
-            # advisor targets read the observation as numpy.
-            cov = self._draw_coverage(obs_cpu, card_mask_cpu)
+    def _rollout_act(self, step):
+        """One step's decision: everything before the envs are stepped, in the order that reads the
+        random generators."""
+        cfg, net = self.cfg, self.net
+        on_cpu = self.device.type == "cpu"
+        # Host-side work reads the CPU copies: only what the network needs crosses to its device
+        # (TODO 26, fix 2; identical values, python_ai/tools/rollout_equivalence.py).
+        obs_cpu = torch.tensor(self._obs, dtype=torch.float32)
+        obs_tensor = obs_cpu if on_cpu else obs_cpu.to(self.device)
 
-            # Captured before step_lstm_and_card advances (hx, cx): a BPTT
-            # chunk starting here resumes from it.
-            hx_in, cx_in = self._hx, self._cx
+        # Derived from obs_tensor and the engine-reported hand readiness,
+        # both of which the buffer stores, so the update recomputes it
+        # bit-identically.
+        hand_ready_cpu = self._hand_ready
+        hand_ready = hand_ready_cpu.to(self.device)
+        card_mask = net.affordability_mask(obs_tensor, hand_ready)
+        card_mask_cpu = card_mask if on_cpu else net.affordability_mask(obs_cpu, hand_ready_cpu)
+        # The coverage draw on the CPU: its draws were already made there (rl/sampling.py), and its
+        # advisor targets read the observation as numpy.
+        cov = self._draw_coverage(obs_cpu, card_mask_cpu)
 
-            with torch.no_grad():
-                # The card is sampled before placement is conditioned on it.
-                # The hi-res map is threaded into placement_given_card so the
-                # trunk's first conv runs once per step
-                # (tests/test_rollout_no_redundant_conv.py).
-                features, card_embeds, spatial_map, hires_map = \
-                    net.extract_features_hires(obs_tensor)
-                card_logits, ab1_logits, ab2_logits, state_value, (self._hx, self._cx) = \
-                    net.step_lstm_and_card(features, (hx_in, cx_in), card_mask)
-                # Drawn on the CPU: MPS can draw a zero-probability arm
-                # (rl/sampling.py). The CPU copy goes to the envs.
-                card_idx, card_idx_cpu = sample_categorical_with_host(card_logits)
-                placement_logits = net.placement_given_card(
-                    self._hx, card_embeds, card_idx, obs_tensor, spatial_map,
-                    hires_map=hires_map)
-                placement_cell, placement_cell_cpu = sample_categorical_with_host(placement_logits)
-                card_logprob = categorical_log_prob(card_logits, card_idx)
-                placement_logprob = ratio_placement_logprob(
-                    categorical_log_prob(placement_logits, placement_cell), card_idx, net.hand_size)
-                total_logprob = card_logprob + placement_logprob
-                # Champion abilities are part of the joint action, sampled
-                # under the readiness reported with this observation.
-                ability_ready_cpu = self._ability_ready
-                ability_ready = ability_ready_cpu.to(self.device)
-                ability_logits = [l for l in (ab1_logits, ab2_logits) if l is not None]
-                ability_actions, ability_logprob, _ = ability_mod.sample(
-                    ability_logits, ability_ready)
-                if ability_logits:
-                    total_logprob = total_logprob + ability_logprob
+        # Captured before step_lstm_and_card advances (hx, cx): a BPTT
+        # chunk starting here resumes from it.
+        hx_in, cx_in = self._hx, self._cx
 
-            # A sampled action had probability > 0, so its log-prob is finite.
-            # If not, the sampler drew a masked arm; the update would turn the
-            # row's ratio NaN and drop its minibatch. Caught here, where it
-            # happens, rather than as a skip one update later.
-            bad = ~torch.isfinite(total_logprob)
-            if bool(bad.any()):
-                self._note_nonfinite_samples(
-                    bad, card_idx, placement_cell, card_logprob, placement_logprob,
-                    ability_logprob if ability_logits else None)
+        with torch.no_grad():
+            # The card is sampled before placement is conditioned on it.
+            # The hi-res map is threaded into placement_given_card so the
+            # trunk's first conv runs once per step
+            # (tests/test_rollout_no_redundant_conv.py).
+            features, card_embeds, spatial_map, hires_map = \
+                net.extract_features_hires(obs_tensor)
+            card_logits, ab1_logits, ab2_logits, state_value, (self._hx, self._cx) = \
+                net.step_lstm_and_card(features, (hx_in, cx_in), card_mask)
+            # Drawn on the CPU: MPS can draw a zero-probability arm
+            # (rl/sampling.py). The CPU copy goes to the envs.
+            card_idx, card_idx_cpu = sample_categorical_with_host(card_logits)
+            placement_logits = net.placement_given_card(
+                self._hx, card_embeds, card_idx, obs_tensor, spatial_map,
+                hires_map=hires_map)
+            placement_cell, placement_cell_cpu = sample_categorical_with_host(placement_logits)
+            card_logprob = categorical_log_prob(card_logits, card_idx)
+            placement_logprob = ratio_placement_logprob(
+                categorical_log_prob(placement_logits, placement_cell), card_idx, net.hand_size)
+            total_logprob = card_logprob + placement_logprob
+            # Champion abilities are part of the joint action, sampled
+            # under the readiness reported with this observation.
+            ability_ready_cpu = self._ability_ready
+            ability_ready = ability_ready_cpu.to(self.device)
+            ability_logits = [l for l in (ab1_logits, ab2_logits) if l is not None]
+            ability_actions, ability_logprob, _ = ability_mod.sample(
+                ability_logits, ability_ready)
+            if ability_logits:
+                total_logprob = total_logprob + ability_logprob
 
-            target_x, target_y = net.cell_to_xy(placement_cell_cpu)
-            action = {
-                "card_index": card_idx_cpu.numpy(),
-                "target_x": target_x.numpy().reshape(cfg.num_envs, 1),
-                "target_y": target_y.numpy().reshape(cfg.num_envs, 1),
-            }
-            # Both keys always present, as AsyncVectorEnv's Dict space
-            # requires.
-            action.update(ability_mod.action_dict(
-                ability_actions, self._ability_slots, cfg.num_envs))
+        # A sampled action had probability > 0, so its log-prob is finite.
+        # If not, the sampler drew a masked arm; the update would turn the
+        # row's ratio NaN and drop its minibatch. Caught here, where it
+        # happens, rather than as a skip one update later.
+        bad = ~torch.isfinite(total_logprob)
+        if bool(bad.any()):
+            self._note_nonfinite_samples(
+                bad, card_idx, placement_cell, card_logprob, placement_logprob,
+                ability_logprob if ability_logits else None)
 
-            next_obs, raw_rewards, terminateds, truncateds, infos = \
-                self.envs.step(action)
-            dones = terminateds | truncateds
-            stats = extract_engine_stats(infos, cfg.num_envs)
-            # Readiness for the next decision. A missing key (phantom step)
-            # reads not-ready.
-            next_ability_ready = ability_mod.ready_from_infos(
-                infos, cfg.num_envs, self._ability_slots)
-            next_hand_ready = hand_slots.ready_from_infos(
-                infos, cfg.num_envs, net.hand_size)
+        target_x, target_y = net.cell_to_xy(placement_cell_cpu)
+        action = {
+            "card_index": card_idx_cpu.numpy(),
+            "target_x": target_x.numpy().reshape(cfg.num_envs, 1),
+            "target_y": target_y.numpy().reshape(cfg.num_envs, 1),
+        }
+        # Both keys always present, as AsyncVectorEnv's Dict space
+        # requires.
+        action.update(ability_mod.action_dict(
+            ability_actions, self._ability_slots, cfg.num_envs))
+        return {
+            "step": step, "action": action, "obs_cpu": obs_cpu, "obs_tensor": obs_tensor,
+            "card_mask": card_mask, "card_mask_cpu": card_mask_cpu, "cov": cov,
+            "hx_in": hx_in, "cx_in": cx_in, "state_value": state_value,
+            "card_idx": card_idx, "card_idx_cpu": card_idx_cpu,
+            "placement_cell": placement_cell, "placement_cell_cpu": placement_cell_cpu,
+            "total_logprob": total_logprob, "ability_actions": ability_actions,
+            "ability_ready_cpu": ability_ready_cpu, "hand_ready_cpu": hand_ready_cpu,
+        }
 
-            boot = self._truncation_bootstrap(dones, raw_rewards, next_obs,
-                                              truncateds)
+    def _rollout_after_step(self, acted, out):
+        """What the next decision needs from this step, done as soon as the envs answer: the next
+        readiness, V(final obs) on a truncation (before the LSTM state is reset), the episode mask and
+        the reset, and the next observation."""
+        cfg, net = self.cfg, self.net
+        next_obs, raw_rewards, terminateds, truncateds, infos = out
+        dones = terminateds | truncateds
+        # Readiness for the next decision. A missing key (phantom step)
+        # reads not-ready.
+        next_ability_ready = ability_mod.ready_from_infos(
+            infos, cfg.num_envs, self._ability_slots)
+        next_hand_ready = hand_slots.ready_from_infos(
+            infos, cfg.num_envs, net.hand_size)
 
-            # A draw is an episode that ended with a near-zero raw reward.
-            draw_source = terminateds if self.draw_on_terminated_only else dones
-            is_draw = draw_source & (np.abs(raw_rewards) < 0.5)
-            draw_penalty = DRAW_PENALTY * is_draw.astype(np.float32)
+        boot = self._truncation_bootstrap(dones, raw_rewards, next_obs,
+                                          truncateds)
 
-            # Shaping uses the config's gamma (the potential terms are
-            # policy-invariant only with the GAE gamma) and the annealed spell
-            # weight. The first real step of an episode is shaped against its
-            # own row, not the phantom step's zero defaults.
-            prev_for_shaping = reseat_prev_stats(stats, self._prev_stats,
-                                                 self._prev2_dones)
-            shaping = compute_shaping(
-                stats, prev_for_shaping, gamma=cfg.gamma,
-                w_spell=spell_value_weight(self.episodes_completed))
-            shaping = shaping * (1.0 - self._prev_dones)
-            flawless = flawless_defense_bonus(dones, raw_rewards, stats,
-                                              prev_for_shaping)
-            shaped_rewards = raw_rewards + shaping - draw_penalty + flawless
-            self.metrics.accumulate(shaped_rewards, shaping)
+        # Under NEXT_STEP autoreset, an env whose previous step ended the
+        # episode does not execute this action: it resets and returns
+        # reward 0. Not a real transition, so it is excluded from the loss
+        # and treated as a trajectory break for GAE and the LSTM state.
+        # Built on the CPU and stored there; the buffer moves them to the
+        # network's device once, when drained. The mask also goes now,
+        # for the (hx, cx) reset.
+        valid = torch.tensor(1.0 - self._prev_dones, dtype=torch.float32)
+        mask_cpu = torch.tensor(1.0 - dones, dtype=torch.float32) * valid
+        mask_col = mask_cpu.to(self.device).unsqueeze(1)
+        # Reset hidden states for environments whose episode just ended.
+        self._hx = self._hx * mask_col
+        self._cx = self._cx * mask_col
 
-            # Under NEXT_STEP autoreset, an env whose previous step ended the
-            # episode does not execute this action: it resets and returns
-            # reward 0. Not a real transition, so it is excluded from the loss
-            # and treated as a trajectory break for GAE and the LSTM state.
-            # Built on the CPU and stored there; the buffer moves them to the
-            # network's device once, when drained. The mask also goes now,
-            # for the (hx, cx) reset below.
-            valid = torch.tensor(1.0 - self._prev_dones, dtype=torch.float32)
-            mask_cpu = torch.tensor(1.0 - dones, dtype=torch.float32) * valid
-            mask = mask_cpu.to(self.device)
+        self._obs = next_obs
+        self._ability_ready = next_ability_ready
+        self._hand_ready = next_hand_ready
+        return dict(acted, next_obs=next_obs, raw_rewards=raw_rewards,
+                    terminateds=terminateds, truncateds=truncateds, infos=infos,
+                    dones=dones, boot=boot, valid=valid, mask_cpu=mask_cpu)
 
-            row = {
-                "obs": obs_tensor,
-                "card_actions": card_idx,
-                "placement_actions": placement_cell,
-                # A decision if the card head had a real choice or a Champion
-                # ability was ready.
-                "decision": ((card_mask_cpu.sum(dim=1) > 1)
-                             | ability_ready_cpu.any(dim=1)).float() * valid,
-                "hx_in": hx_in,
-                "cx_in": cx_in,
-                "logprobs": total_logprob,
-                "values": state_value.squeeze(-1),
-                "rewards": torch.tensor(shaped_rewards, dtype=torch.float32),
-                "masks": mask_cpu,
-                "valid": valid,
-                # Raw per-step stream (-1 = nothing played), turned into
-                # next-card labels inside the update.
-                "aux_opp_played": torch.tensor(
-                    opponent_played_card(infos, cfg.num_envs)),
-                "coverage_slot": cov["slot"],
-                "hand_ready": hand_ready_cpu,
-            }
-            if self.uses_truncation_bootstrap:
-                row["boot_nonterminal"] = boot["nonterminal"] * valid
-                row["trunc_flag"] = boot["flag"]
-                row["trunc_boot"] = boot["value"]
-            if self._ability_slots:
-                row["ability_actions"] = ability_actions
-                row["ability_ready"] = ability_ready_cpu
-            if advisor_target.enabled():
-                row["coverage_target"] = cov["target"]
-                row["coverage_has"] = cov["has"]
-            self.buffer.add(**row)
+    def _rollout_book(self, s):
+        """A step's bookkeeping: shaping, the buffer row, the hooks, the episode count. Reads and
+        updates only the bookkeeping state (previous stats and dones, metrics, episodes)."""
+        cfg = self.cfg
+        raw_rewards, terminateds, dones, infos = s["raw_rewards"], s["terminateds"], s["dones"], s["infos"]
+        valid = s["valid"]
+        stats = extract_engine_stats(infos, cfg.num_envs)
 
-            # Reset hidden states for environments whose episode just ended.
-            mask_col = mask.unsqueeze(1)
-            self._hx = self._hx * mask_col
-            self._cx = self._cx * mask_col
+        # A draw is an episode that ended with a near-zero raw reward.
+        draw_source = terminateds if self.draw_on_terminated_only else dones
+        is_draw = draw_source & (np.abs(raw_rewards) < 0.5)
+        draw_penalty = DRAW_PENALTY * is_draw.astype(np.float32)
 
-            ctx = StepContext(
-                step=step, obs_tensor=obs_tensor, next_obs=next_obs,
-                card_idx=card_idx, placement_cell=placement_cell,
-                card_mask=card_mask, raw_rewards=raw_rewards,
-                terminateds=terminateds, truncateds=truncateds, dones=dones,
-                infos=infos, stats=stats, prev_stats=self._prev_stats,
-                prev_dones=self._prev_dones, obs_cpu=obs_cpu,
-                card_idx_cpu=card_idx_cpu, placement_cell_cpu=placement_cell_cpu)
-            self.on_step(ctx)
-            for i, done in enumerate(dones):
-                if done:
-                    self.episodes_completed += 1
-                    self.on_episode_end(i, ctx)
+        # Shaping uses the config's gamma (the potential terms are
+        # policy-invariant only with the GAE gamma) and the annealed spell
+        # weight. The first real step of an episode is shaped against its
+        # own row, not the phantom step's zero defaults.
+        prev_for_shaping = reseat_prev_stats(stats, self._prev_stats,
+                                             self._prev2_dones)
+        shaping = compute_shaping(
+            stats, prev_for_shaping, gamma=cfg.gamma,
+            w_spell=spell_value_weight(self.episodes_completed))
+        shaping = shaping * (1.0 - self._prev_dones)
+        flawless = flawless_defense_bonus(dones, raw_rewards, stats,
+                                          prev_for_shaping)
+        shaped_rewards = raw_rewards + shaping - draw_penalty + flawless
+        self.metrics.accumulate(shaped_rewards, shaping)
 
-            self._obs = next_obs
-            self._prev_stats = stats
-            self._ability_ready = next_ability_ready
-            self._hand_ready = next_hand_ready
-            self._prev2_dones = self._prev_dones
-            self._prev_dones = dones
+        cov, boot = s["cov"], s["boot"]
+        row = {
+            "obs": s["obs_tensor"],
+            "card_actions": s["card_idx"],
+            "placement_actions": s["placement_cell"],
+            # A decision if the card head had a real choice or a Champion
+            # ability was ready.
+            "decision": ((s["card_mask_cpu"].sum(dim=1) > 1)
+                         | s["ability_ready_cpu"].any(dim=1)).float() * valid,
+            "hx_in": s["hx_in"],
+            "cx_in": s["cx_in"],
+            "logprobs": s["total_logprob"],
+            "values": s["state_value"].squeeze(-1),
+            "rewards": torch.tensor(shaped_rewards, dtype=torch.float32),
+            "masks": s["mask_cpu"],
+            "valid": valid,
+            # Raw per-step stream (-1 = nothing played), turned into
+            # next-card labels inside the update.
+            "aux_opp_played": torch.tensor(
+                opponent_played_card(infos, cfg.num_envs)),
+            "coverage_slot": cov["slot"],
+            "hand_ready": s["hand_ready_cpu"],
+        }
+        if self.uses_truncation_bootstrap:
+            row["boot_nonterminal"] = boot["nonterminal"] * valid
+            row["trunc_flag"] = boot["flag"]
+            row["trunc_boot"] = boot["value"]
+        if self._ability_slots:
+            row["ability_actions"] = s["ability_actions"]
+            row["ability_ready"] = s["ability_ready_cpu"]
+        if advisor_target.enabled():
+            row["coverage_target"] = cov["target"]
+            row["coverage_has"] = cov["has"]
+        self.buffer.add(**row)
+
+        ctx = StepContext(
+            step=s["step"], obs_tensor=s["obs_tensor"], next_obs=s["next_obs"],
+            card_idx=s["card_idx"], placement_cell=s["placement_cell"],
+            card_mask=s["card_mask"], raw_rewards=raw_rewards,
+            terminateds=terminateds, truncateds=s["truncateds"], dones=dones,
+            infos=infos, stats=stats, prev_stats=self._prev_stats,
+            prev_dones=self._prev_dones, obs_cpu=s["obs_cpu"],
+            card_idx_cpu=s["card_idx_cpu"], placement_cell_cpu=s["placement_cell_cpu"])
+        self.on_step(ctx)
+        for i, done in enumerate(dones):
+            if done:
+                self.episodes_completed += 1
+                self.on_episode_end(i, ctx)
+
+        self._prev_stats = stats
+        self._prev2_dones = self._prev_dones
+        self._prev_dones = dones
 
     def _draw_coverage(self, obs_tensor, card_mask):
         """One affordable hand slot per env, plus the advisor's surface for it.
