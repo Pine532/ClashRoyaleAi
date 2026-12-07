@@ -149,6 +149,7 @@ def main():
     p.add_argument("--envs", type=int, default=4)
     p.add_argument("--steps", type=int, default=50)
     p.add_argument("--seed", type=int, default=4242)
+    p.add_argument("--dump-net", help="replay: also save the final network state_dict here (to size a difference)")
     args = p.parse_args()
     scratch = os.path.splitext(os.path.abspath(args.out))[0] + "_scratch"
     shutil.rmtree(scratch, ignore_errors=True)
@@ -200,6 +201,9 @@ def main():
           "optimizer": any_hash(trainer.optimizer.state_dict()), "hx_cx": any_hash([trainer._hx, trainer._cx])}
     print(f"stepped with step_async/step_wait (bookkeeping overlapped): {trainer.envs.used_async}")
     json.dump(fp, open(args.out, "w"), indent=1)
+    if args.dump_net:
+        from python_ai.rl.checkpointing import atomic_save
+        atomic_save({k: v.detach().cpu() for k, v in trainer.net.state_dict().items()}, args.dump_net)
     print(f"fingerprint {args.out}: {len(actions)} steps, net {fp['net'][:12]}, optimizer {fp['optimizer'][:12]}")
 
 
